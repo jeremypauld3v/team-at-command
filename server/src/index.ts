@@ -7,7 +7,12 @@ import express from 'express';
 import cors from 'cors';
 import { WebSocketServer, WebSocket } from 'ws';
 import { CompanyEngine } from './orchestrator/CompanyEngine.js';
-import type { BlueprintId, IntegrationProvider } from '../../shared/types.js';
+import type {
+  BlueprintId,
+  BuildMode,
+  ImageAttachment,
+  IntegrationProvider,
+} from '../../shared/types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Load root .env if present
@@ -19,7 +24,7 @@ const engine = new CompanyEngine(process.env.GEMINI_API_KEY || '');
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '4mb' }));
+app.use(express.json({ limit: '16mb' }));
 
 // Health & State
 app.get('/api/health', (_req, res) => {
@@ -86,8 +91,11 @@ app.put('/api/agents/:id', (req, res) => {
 // Direct 1-on-1 Agent Chat
 app.post('/api/agents/:id/chat', async (req, res) => {
   try {
-    const { message } = req.body as { message: string };
-    const result = await engine.chatWithAgent(req.params.id, message || '');
+    const { message, attachments } = req.body as {
+      message: string;
+      attachments?: ImageAttachment[];
+    };
+    const result = await engine.chatWithAgent(req.params.id, message || '', attachments);
     res.json({ ...result, state: engine.getSnapshot() });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Chat failed' });
@@ -97,8 +105,13 @@ app.post('/api/agents/:id/chat', async (req, res) => {
 // Launch Project
 app.post('/api/projects', async (req, res) => {
   try {
-    const { goal, title } = req.body as { goal: string; title?: string };
-    const project = await engine.startProject(goal, title);
+    const { goal, title, buildMode, attachments } = req.body as {
+      goal: string;
+      title?: string;
+      buildMode?: BuildMode;
+      attachments?: ImageAttachment[];
+    };
+    const project = await engine.startProject(goal || '', title, { buildMode, attachments });
     res.json({ project, state: engine.getSnapshot() });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to start project' });
@@ -135,11 +148,25 @@ app.post('/api/projects/:id/cancel', (req, res) => {
 // Direct Follow-Up Iteration on Existing Project
 app.post('/api/projects/:id/followup', async (req, res) => {
   try {
-    const { instruction } = req.body as { instruction: string };
-    const snap = await engine.followUpProject(req.params.id, instruction || '');
+    const { instruction, attachments } = req.body as {
+      instruction: string;
+      attachments?: ImageAttachment[];
+    };
+    const snap = await engine.followUpProject(req.params.id, instruction || '', attachments);
     res.json({ state: snap });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Follow-up failed' });
+  }
+});
+
+// 1-Tap Live Preview Runtime Error Auto-Fix
+app.post('/api/projects/:id/autofix', async (req, res) => {
+  try {
+    const { errors } = req.body as { errors?: string[] };
+    const snap = await engine.autoFixRuntimeErrors(req.params.id, errors ?? []);
+    res.json({ state: snap });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Auto-fix failed' });
   }
 });
 

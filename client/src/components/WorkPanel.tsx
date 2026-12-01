@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
   Check,
   CheckCircle2,
@@ -26,6 +27,7 @@ import {
   Terminal,
   Trash2,
   UserPlus,
+  Wrench,
   X,
   XCircle,
 } from 'lucide-react';
@@ -34,26 +36,34 @@ import type {
   ExecutionTargetUpdate,
   IntegrationProvider,
   IntegrationUpdateInput,
+  LiveStreamStatus,
   ProjectArtifact,
 } from '../../../shared/types';
-import JSZip from 'jszip';
 import { ConnectPanel } from './ConnectPanel';
-import { MarkdownView } from './MarkdownView';
+import { LiveStreamBanner } from './LiveStreamBanner';
 import { getSavedServerUrl, type RuntimeConnectionMode } from '../api';
+
+const LazyMarkdownView = React.lazy(() =>
+  import('./MarkdownView').then((m) => ({ default: m.MarkdownView }))
+);
 
 export type PanelTab = 'inbox' | 'studio' | 'sprint' | 'connect';
 
 interface WorkPanelProps {
   state: CompanyStateSnapshot;
+  liveStream?: LiveStreamStatus | null;
   runtimeMode: RuntimeConnectionMode;
   serverUrl: string;
   onChangeServerUrl: (url: string) => Promise<{ ok: boolean; message: string }>;
   activeTab: PanelTab;
   onChangeTab: (tab: PanelTab) => void;
+  fullscreenPreview?: boolean;
+  onChangeFullscreenPreview?: (open: boolean) => void;
   onSelectProject: (projectId: string) => Promise<void>;
   onOpenProjects: () => void;
   onRetryProject?: (projectId: string) => Promise<void>;
   onCancelProject?: (projectId: string) => Promise<void>;
+  onAutoFixPreviewErrors?: (projectId: string, errors: string[]) => Promise<void>;
   onResolveApproval: (id: string, decision: 'approve' | 'revise', note?: string) => Promise<void>;
   onSaveWorkspaceFile: (projectId: string, path: string, content: string) => Promise<void>;
   onRunWorkspaceTests: (projectId: string) => Promise<void>;
@@ -81,15 +91,19 @@ interface WorkPanelProps {
 
 export const WorkPanel: React.FC<WorkPanelProps> = ({
   state,
+  liveStream,
   runtimeMode,
   serverUrl,
   onChangeServerUrl,
   activeTab,
   onChangeTab,
+  fullscreenPreview: controlledFs,
+  onChangeFullscreenPreview,
   onSelectProject,
   onOpenProjects,
   onRetryProject,
   onCancelProject,
+  onAutoFixPreviewErrors,
   onResolveApproval,
   onSaveWorkspaceFile,
   onRunWorkspaceTests,
@@ -112,9 +126,20 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
   const [inboxMode, setInboxMode] = useState<'approvals' | 'activity'>('approvals');
   const [studioSub, setStudioSub] = useState<'preview' | 'editor' | 'diffs' | 'terminal' | 'docs'>('preview');
   const [sprintSub, setSprintSub] = useState<'board' | 'team' | 'playbook'>('board');
-  const [fullscreenPreview, setFullscreenPreview] = useState(false);
+  const [localFs, setLocalFs] = useState(false);
+  const fullscreenPreview = controlledFs ?? localFs;
+  const setFullscreenPreview = (open: boolean) => {
+    setLocalFs(open);
+    onChangeFullscreenPreview?.(open);
+  };
   const [docRawMode, setDocRawMode] = useState(false);
   const [copiedDoc, setCopiedDoc] = useState(false);
+
+  const [previewErrors, setPreviewErrors] = useState<string[]>([]);
+  const [showErrorConsole, setShowErrorConsole] = useState(false);
+  const [autoFixingPreview, setAutoFixingPreview] = useState(false);
+  const previewIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const fsIframeRef = useRef<HTMLIFrameElement | null>(null);
 
   const [revisionNotes, setRevisionNotes] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -144,6 +169,10 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
         .filter((t) => t.projectId === activeProject.id)
         .sort((a, b) => a.stageIndex - b.stageIndex)
     : [];
+  const activeRunningTask = projectTasks.find((t) => t.status === 'in_progress') ?? null;
+  const activeRunningAgent = activeRunningTask
+    ? state.agents.find((a) => a.id === activeRunningTask.assigneeId) ?? null
+    : null;
   const projectArtifacts = activeProject
     ? state.artifacts.filter((a) => a.projectId === activeProject.id)
     : state.artifacts;
@@ -160,6 +189,32 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
     setSelectedArtifactId(null);
     setFullscreenPreview(false);
   }, [activeProject?.id]);
+
+  // Clear captured runtime errors whenever preview HTML reloads or project switches
+  useEffect(() => {
+    setPreviewErrors([]);
+    setShowErrorConsole(false);
+  }, [activeProject?.id, previewHtml]);
+
+  // Listen for runtime errors reported by the sandboxed preview iframe bridge
+  useEffect(() => {
+    const onMessage = (e: MessageEvent) => {
+      const d = e.data as { type?: string; message?: string; line?: number; source?: string } | null;
+      if (!d || d.type !== 'tac-preview-error' || !d.message) return;
+      const fromPreview =
+        e.source === previewIframeRef.current?.contentWindow ||
+        e.source === fsIframeRef.current?.contentWindow;
+      if (!fromPreview) return;
+      const loc = d.line && d.line > 0 ? ` (line ${d.line})` : '';
+      const formatted = `${String(d.message).trim()}${loc}`;
+      setPreviewErrors((prev) => {
+        if (prev.includes(formatted)) return prev;
+        return [...prev, formatted].slice(0, 8);
+      });
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
 
   useEffect(() => {
     if (!workspaceFiles.length) {
@@ -364,11 +419,13 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
                           </button>
                         </div>
                         <h4>{appr.title}</h4>
-                        <MarkdownView
-                          content={appr.summary}
-                          variant="compact"
-                          className="approval-summary"
-                        />
+                        <Suspense fallback={<p className="approval-summary">{appr.summary}</p>}>
+                          <LazyMarkdownView
+                            content={appr.summary}
+                            variant="compact"
+                            className="approval-summary"
+                          />
+                        </Suspense>
                         <div className="approval-links">
                           {linkedArt && (
                             <button
@@ -521,6 +578,7 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
                           window.open(`${base}/api/projects/${activeProject.id}/zip`, '_blank');
                           return;
                         }
+                        const { default: JSZip } = await import('jszip');
                         const zip = new JSZip();
                         for (const f of workspaceFiles) {
                           zip.file(f.path, f.content);
@@ -543,6 +601,17 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
                   )}
                 </div>
               </div>
+            )}
+
+            {activeProject && activeRunningTask && (
+              <LiveStreamBanner
+                agentName={activeRunningAgent?.name ?? 'Team'}
+                speechOrTitle={activeRunningAgent?.speech || activeRunningTask.title}
+                stream={liveStream}
+                onStop={
+                  onCancelProject ? () => void onCancelProject(activeProject.id) : undefined
+                }
+              />
             )}
 
             {workspaceFiles.length === 0 && projectArtifacts.length === 0 ? (
@@ -602,16 +671,65 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
                     <div className="preview-frame-wrap">
                       <div className="preview-bar">
                         <span className="eyebrow">LIVE SANDBOX PREVIEW</span>
-                        <button
-                          type="button"
-                          className="btn-secondary-sm"
-                          style={{ padding: '4px 9px', fontSize: '0.72rem' }}
-                          onClick={() => setFullscreenPreview(true)}
-                        >
-                          <Maximize2 size={12} /> Fullscreen
-                        </button>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          {previewErrors.length > 0 && (
+                            <button
+                              type="button"
+                              className="preview-err-pill"
+                              data-testid="preview-error-pill"
+                              onClick={() => setShowErrorConsole((v) => !v)}
+                            >
+                              <AlertTriangle size={12} />
+                              <span>
+                                {previewErrors.length}{' '}
+                                {previewErrors.length === 1 ? 'Error' : 'Errors'}
+                              </span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn-secondary-sm"
+                            style={{ padding: '4px 9px', fontSize: '0.72rem' }}
+                            onClick={() => setFullscreenPreview(true)}
+                          >
+                            <Maximize2 size={12} /> Fullscreen
+                          </button>
+                        </div>
                       </div>
+                      {previewErrors.length > 0 && showErrorConsole && (
+                        <div className="preview-error-drawer" data-testid="preview-error-drawer">
+                          <div className="preview-error-head">
+                            <span>Runtime Errors Captured in Preview</span>
+                            {activeProject && onAutoFixPreviewErrors && (
+                              <button
+                                type="button"
+                                className="btn-primary-sm"
+                                data-testid="autofix-preview-btn"
+                                style={{ padding: '4px 10px', fontSize: '0.72rem' }}
+                                disabled={autoFixingPreview || Boolean(activeRunningTask)}
+                                onClick={async () => {
+                                  setAutoFixingPreview(true);
+                                  try {
+                                    await onAutoFixPreviewErrors(activeProject.id, previewErrors);
+                                  } finally {
+                                    setAutoFixingPreview(false);
+                                  }
+                                }}
+                              >
+                                <Wrench size={12} />{' '}
+                                {autoFixingPreview ? 'Sending to Dev...' : 'Auto-Fix with Dev'}
+                              </button>
+                            )}
+                          </div>
+                          <ul className="preview-error-list">
+                            {previewErrors.map((err, i) => (
+                              <li key={i}>{err}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
                       <iframe
+                        ref={previewIframeRef}
                         key={`${activeProject?.id ?? 'none'}-${previewHtml.length}`}
                         title="Workspace Live App Preview"
                         srcDoc={previewHtml}
@@ -823,7 +941,13 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
                           <pre className="doc-viewer doc-raw-viewer">{currentArtifact.content}</pre>
                         ) : (
                           <div className="doc-viewer doc-md-viewer">
-                            <MarkdownView content={currentArtifact.content} variant="doc" />
+                            <Suspense
+                              fallback={
+                                <pre className="doc-raw-viewer">{currentArtifact.content}</pre>
+                              }
+                            >
+                              <LazyMarkdownView content={currentArtifact.content} variant="doc" />
+                            </Suspense>
                           </div>
                         )}
                       </>
@@ -1051,15 +1175,38 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
               <Play size={14} />
               <span>{activeProject?.title ?? 'Live App Preview'}</span>
             </div>
-            <button
-              type="button"
-              className="btn-secondary-sm"
-              onClick={() => setFullscreenPreview(false)}
-            >
-              <X size={14} /> Close
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              {previewErrors.length > 0 && activeProject && onAutoFixPreviewErrors && (
+                <button
+                  type="button"
+                  className="btn-primary-sm"
+                  style={{ padding: '4px 10px', fontSize: '0.72rem' }}
+                  disabled={autoFixingPreview || Boolean(activeRunningTask)}
+                  onClick={async () => {
+                    setAutoFixingPreview(true);
+                    try {
+                      await onAutoFixPreviewErrors(activeProject.id, previewErrors);
+                      setFullscreenPreview(false);
+                    } finally {
+                      setAutoFixingPreview(false);
+                    }
+                  }}
+                >
+                  <Wrench size={12} /> Fix {previewErrors.length}{' '}
+                  {previewErrors.length === 1 ? 'Error' : 'Errors'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-secondary-sm"
+                onClick={() => setFullscreenPreview(false)}
+              >
+                <X size={14} /> Close
+              </button>
+            </div>
           </div>
           <iframe
+            ref={fsIframeRef}
             title="Fullscreen Workspace Live App Preview"
             srcDoc={previewHtml}
             sandbox="allow-scripts"

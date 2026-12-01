@@ -319,6 +319,13 @@ export class WorkspaceManager {
       }
     );
 
+    const bridgeScript = `<script data-tac-bridge="1">(function(){function s(m,u,l){try{window.parent.postMessage({type:"tac-preview-error",message:String(m||"Runtime error"),source:String(u||""),line:Number(l||0)},"*");}catch(_e){}}window.addEventListener("error",function(e){s(e.message||(e.error&&e.error.message)||"Uncaught error",e.filename||"",e.lineno||0);});window.addEventListener("unhandledrejection",function(e){var r=e.reason;s("Unhandled Promise rejection: "+(r&&r.message?r.message:String(r)),"",0);});var ce=console.error;console.error=function(){try{var p=[];for(var i=0;i<arguments.length;i++){var a=arguments[i];p.push(a instanceof Error?(a.stack||a.message):typeof a==="object"?JSON.stringify(a):String(a));}s(p.join(" "),"console.error",0);}catch(_e){}if(ce)return ce.apply(console,arguments);};})();</script>`;
+    if (/<head[^>]*>/i.test(html)) {
+      html = html.replace(/<head[^>]*>/i, (m) => `${m}\n${bridgeScript}`);
+    } else {
+      html = `${bridgeScript}\n${html}`;
+    }
+
     return html;
   }
 

@@ -3,6 +3,8 @@ package com.teamatcommand.app;
 import android.os.Build;
 import android.os.Bundle;
 import android.webkit.WebSettings;
+import android.webkit.WebView;
+import androidx.activity.OnBackPressedCallback;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
@@ -20,5 +22,24 @@ public class MainActivity extends BridgeActivity {
                 settings.setForceDark(forceDarkOff);
             }
         }
+
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                WebView webView = (bridge != null) ? bridge.getWebView() : null;
+                if (webView != null) {
+                    webView.evaluateJavascript(
+                        "(function(){ try { return typeof window.__tacHandleAndroidBack === 'function' ? Boolean(window.__tacHandleAndroidBack()) : false; } catch(_e) { return false; } })()",
+                        value -> {
+                            if (!"true".equals(value)) {
+                                moveTaskToBack(true);
+                            }
+                        }
+                    );
+                } else {
+                    moveTaskToBack(true);
+                }
+            }
+        });
     }
 }

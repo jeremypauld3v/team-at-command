@@ -2,10 +2,13 @@ import type {
   AgentUpdateInput,
   AiProviderId,
   BlueprintId,
+  BuildMode,
   CompanyStateSnapshot,
   ExecutionTargetUpdate,
+  ImageAttachment,
   IntegrationProvider,
   IntegrationUpdateInput,
+  LiveStreamStatus,
 } from '../../shared/types';
 import { mobileEngine } from './mobileEngine';
 
@@ -110,6 +113,12 @@ export function subscribeStandaloneState(listener: (snap: CompanyStateSnapshot) 
   return mobileEngine.subscribe(listener);
 }
 
+export function subscribeLiveStreams(
+  listener: (streams: Record<string, LiveStreamStatus>) => void
+): () => void {
+  return mobileEngine.subscribeLiveStreams(listener);
+}
+
 async function serverRequest<T>(path: string, options?: RequestInit): Promise<T> {
   const base = getSavedServerUrl();
   const res = await fetch(`${base}${path}`, {
@@ -152,21 +161,47 @@ export const tacApi = {
     });
   },
 
-  startProject: async (goal: string, title?: string) => {
+  startProject: async (
+    goal: string,
+    title?: string,
+    options?: { buildMode?: BuildMode; attachments?: ImageAttachment[] }
+  ) => {
     await ensureReady();
-    if (activeMode === 'standalone') return mobileEngine.startProject(goal, title);
+    if (activeMode === 'standalone') return mobileEngine.startProject(goal, title, options);
     return serverRequest<{ state: CompanyStateSnapshot }>('/api/projects', {
       method: 'POST',
-      body: JSON.stringify({ goal, title }),
+      body: JSON.stringify({
+        goal,
+        title,
+        buildMode: options?.buildMode,
+        attachments: options?.attachments,
+      }),
     });
   },
 
-  followUpProject: async (projectId: string, instruction: string) => {
+  followUpProject: async (
+    projectId: string,
+    instruction: string,
+    attachments?: ImageAttachment[]
+  ) => {
     await ensureReady();
-    if (activeMode === 'standalone') return mobileEngine.followUpProject(projectId, instruction);
+    if (activeMode === 'standalone') {
+      return mobileEngine.followUpProject(projectId, instruction, attachments);
+    }
     return serverRequest<{ state: CompanyStateSnapshot }>(`/api/projects/${projectId}/followup`, {
       method: 'POST',
-      body: JSON.stringify({ instruction }),
+      body: JSON.stringify({ instruction, attachments }),
+    });
+  },
+
+  autoFixRuntimeErrors: async (projectId: string, errors: string[]) => {
+    await ensureReady();
+    if (activeMode === 'standalone') {
+      return mobileEngine.autoFixRuntimeErrors(projectId, errors);
+    }
+    return serverRequest<{ state: CompanyStateSnapshot }>(`/api/projects/${projectId}/autofix`, {
+      method: 'POST',
+      body: JSON.stringify({ errors }),
     });
   },
 
@@ -272,12 +307,14 @@ export const tacApi = {
     });
   },
 
-  chatWithAgent: async (agentId: string, message: string) => {
+  chatWithAgent: async (agentId: string, message: string, attachments?: ImageAttachment[]) => {
     await ensureReady();
-    if (activeMode === 'standalone') return mobileEngine.chatWithAgent(agentId, message);
+    if (activeMode === 'standalone') {
+      return mobileEngine.chatWithAgent(agentId, message, attachments);
+    }
     return serverRequest<{ reply: string; state: CompanyStateSnapshot }>(`/api/agents/${agentId}/chat`, {
       method: 'POST',
-      body: JSON.stringify({ message }),
+      body: JSON.stringify({ message, attachments }),
     });
   },
 

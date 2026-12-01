@@ -1,14 +1,27 @@
-import React, { useEffect, useState } from 'react';
-import { MessageSquare, Save, Send, SlidersHorizontal, Sparkles, X } from 'lucide-react';
-import type { AgentProfile, AgentUpdateInput, AiProviderId } from '../../../shared/types';
+import React, { Suspense, useEffect, useRef, useState } from 'react';
+import { ImagePlus, MessageSquare, Save, Send, SlidersHorizontal, Sparkles, X } from 'lucide-react';
+import type {
+  AgentProfile,
+  AgentUpdateInput,
+  AiProviderId,
+  ImageAttachment,
+} from '../../../shared/types';
 import { AI_PROVIDERS, AI_PROVIDER_LIST } from '../../../shared/aiProviders';
-import { MarkdownView } from './MarkdownView';
+import { compressImageFiles, MAX_ATTACHMENTS } from '../imageUtils';
+
+const LazyMarkdownView = React.lazy(() =>
+  import('./MarkdownView').then((m) => ({ default: m.MarkdownView }))
+);
 
 interface AgentInspectorProps {
   agent: AgentProfile;
   companyProvider: AiProviderId;
   onClose: () => void;
-  onSendChat: (agentId: string, message: string) => Promise<string>;
+  onSendChat: (
+    agentId: string,
+    message: string,
+    attachments?: ImageAttachment[]
+  ) => Promise<string>;
   onUpdateAgent: (agentId: string, patch: AgentUpdateInput) => Promise<void>;
 }
 
@@ -23,13 +36,17 @@ export const AgentInspector: React.FC<AgentInspectorProps> = ({
 }) => {
   const [tab, setTab] = useState<'chat' | 'edit'>('chat');
   const [input, setInput] = useState('');
+  const [attachments, setAttachments] = useState<ImageAttachment[]>([]);
   const [sending, setSending] = useState(false);
-  const [messages, setMessages] = useState<Array<{ from: 'boss' | 'agent'; text: string }>>([
+  const [messages, setMessages] = useState<
+    Array<{ from: 'boss' | 'agent'; text: string; attachments?: ImageAttachment[] }>
+  >([
     {
       from: 'agent',
       text: `Hey Boss! I'm ${agent.name} (${agent.role}). ${agent.speech}`,
     },
   ]);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Customize form state
   const [name, setName] = useState(agent.name);
@@ -53,6 +70,7 @@ export const AgentInspector: React.FC<AgentInspectorProps> = ({
     setModelOverride(agent.modelOverride || '');
     setSystemPrompt(agent.systemPrompt);
     setShirt(agent.avatar.shirt);
+    setAttachments([]);
     setMessages([
       {
         from: 'agent',
@@ -64,15 +82,36 @@ export const AgentInspector: React.FC<AgentInspectorProps> = ({
   const effectiveProvider = providerOverride || companyProvider || 'gemini';
   const effectiveSpec = AI_PROVIDERS[effectiveProvider];
 
+  const handlePickImages = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || !files.length) return;
+    try {
+      const compressed = await compressImageFiles(files, attachments.length);
+      setAttachments((prev) => [...prev, ...compressed].slice(0, MAX_ATTACHMENTS));
+    } catch (err) {
+      setMessages((prev) => [
+        ...prev,
+        { from: 'agent', text: err instanceof Error ? err.message : 'Could not attach image.' },
+      ]);
+    } finally {
+      e.target.value = '';
+    }
+  };
+
   const handleSubmitChat = async (e: React.FormEvent) => {
     e.preventDefault();
     const text = input.trim();
-    if (!text || sending) return;
+    if ((!text && attachments.length === 0) || sending) return;
+    const sentAtts = attachments.length ? [...attachments] : undefined;
     setInput('');
-    setMessages((prev) => [...prev, { from: 'boss', text }]);
+    setAttachments([]);
+    setMessages((prev) => [
+      ...prev,
+      { from: 'boss', text: text || 'Attached screenshot(s)', attachments: sentAtts },
+    ]);
     setSending(true);
     try {
-      const reply = await onSendChat(agent.id, text);
+      const reply = await onSendChat(agent.id, text, sentAtts);
       setMessages((prev) => [...prev, { from: 'agent', text: reply }]);
     } catch (err) {
       setMessages((prev) => [
@@ -167,8 +206,22 @@ export const AgentInspector: React.FC<AgentInspectorProps> = ({
           <div className="inspector-chat">
             {messages.map((m, idx) => (
               <div key={idx} className={`chat-bubble bubble-${m.from}`}>
+                {m.attachments && m.attachments.length > 0 && (
+                  <div className="chat-att-grid">
+                    {m.attachments.map((att) => (
+                      <img
+                        key={att.id}
+                        src={att.dataUrl}
+                        alt={att.name}
+                        className="chat-att-img"
+                      />
+                    ))}
+                  </div>
+                )}
                 {m.from === 'agent' ? (
-                  <MarkdownView content={m.text} variant="compact" />
+                  <Suspense fallback={<span>{m.text}</span>}>
+                    <LazyMarkdownView content={m.text} variant="compact" />
+                  </Suspense>
                 ) : (
                   m.text
                 )}
@@ -181,15 +234,58 @@ export const AgentInspector: React.FC<AgentInspectorProps> = ({
             )}
           </div>
 
+          {attachments.length > 0 && (
+            <div className="attachment-strip inspector-att-strip">
+              {attachments.map((att) => (
+                <div key={att.id} className="attachment-chip">
+                  <img src={att.dataUrl} alt={att.name} />
+                  <span>{att.name.slice(0, 14)}</span>
+                  <button
+                    type="button"
+                    aria-label={`Remove ${att.name}`}
+                    onClick={() =>
+                      setAttachments((prev) => prev.filter((x) => x.id !== att.id))
+                    }
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
           <form className="inspector-form" onSubmit={handleSubmitChat}>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              style={{ display: 'none' }}
+              data-testid="inspector-image-input"
+              onChange={handlePickImages}
+            />
+            <button
+              type="button"
+              className="btn-mic"
+              title="Attach screenshot or reference image"
+              aria-label="Attach image to desk chat"
+              disabled={attachments.length >= MAX_ATTACHMENTS || sending}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <ImagePlus size={15} />
+            </button>
             <input
               type="text"
               className="text-input"
-              placeholder={`Message ${agent.name} (English or Taglish)...`}
+              placeholder={`Message ${agent.name} (or attach screenshot)...`}
               value={input}
               onChange={(e) => setInput(e.target.value)}
             />
-            <button type="submit" className="btn-primary-sm" disabled={sending}>
+            <button
+              type="submit"
+              className="btn-primary-sm"
+              disabled={sending || (!input.trim() && attachments.length === 0)}
+            >
               <Send size={15} />
             </button>
           </form>

@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AgentRunner, callAiProvider, type FetchLike } from './AgentRunner.js';
+import { AgentRunner, callAiProvider, extractBase64Image, type FetchLike } from './AgentRunner.js';
 import { estimateTokenCost, maskApiKey } from './Guardrails.js';
 import { getEffortCapabilities } from '../../../shared/aiProviders.js';
+import { WorkspaceManager } from '../workspace/WorkspaceManager.js';
 
 function mockJsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -309,3 +310,87 @@ test('getEffortCapabilities dynamically adapts options to selected provider and 
   assert.equal(gpt5.supported, true);
   assert.equal(gpt5.options.some((o) => o.id === 'xhigh'), true);
 });
+
+test('callAiProvider formats Vision ImageAttachment blocks for Anthropic and OpenAI-compatible providers', async () => {
+  const sampleImg = {
+    id: 'img-1',
+    name: 'mockup.png',
+    mimeType: 'image/png' as const,
+    dataUrl:
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    width: 1,
+    height: 1,
+  };
+
+  const parsed = extractBase64Image(sampleImg.dataUrl);
+  assert.ok(parsed);
+  assert.equal(parsed.mimeType, 'image/png');
+
+  let claudeBody: Record<string, unknown> = {};
+  await callAiProvider(
+    {
+      provider: 'anthropic',
+      apiKey: 'sk-ant-test',
+      model: 'claude-sonnet-4-5',
+      systemInstruction: 'UI Reviewer',
+      prompt: 'Inspect screenshot',
+      attachments: [sampleImg],
+      temperature: 0.3,
+      maxOutputTokens: 512,
+      timeoutMs: 5000,
+    },
+    async (_url, init) => {
+      claudeBody = JSON.parse(String(init?.body || '{}'));
+      return mockJsonResponse({
+        content: [{ type: 'text', text: 'Looks sharp!' }],
+        usage: { input_tokens: 50, output_tokens: 10 },
+      });
+    }
+  );
+  const claudeMsgs = claudeBody.messages as Array<{ content: Array<{ type: string }> }>;
+  assert.equal(Array.isArray(claudeMsgs[0].content), true);
+  assert.equal(claudeMsgs[0].content[0].type, 'image');
+  assert.equal(claudeMsgs[0].content[1].type, 'text');
+
+  let openAiBody: Record<string, unknown> = {};
+  await callAiProvider(
+    {
+      provider: 'openai',
+      apiKey: 'sk-openai-test',
+      model: 'gpt-4.1',
+      systemInstruction: 'UI Reviewer',
+      prompt: 'Inspect screenshot',
+      attachments: [sampleImg],
+      temperature: 0.3,
+      maxOutputTokens: 512,
+      timeoutMs: 5000,
+    },
+    async (_url, init) => {
+      openAiBody = JSON.parse(String(init?.body || '{}'));
+      return mockJsonResponse({
+        choices: [{ message: { content: 'Verified!' } }],
+        usage: { prompt_tokens: 40, completion_tokens: 8 },
+      });
+    }
+  );
+  const openAiMsgs = openAiBody.messages as Array<{ role: string; content: unknown }>;
+  const userContent = openAiMsgs.find((m) => m.role === 'user')?.content as Array<{ type: string }>;
+  assert.equal(Array.isArray(userContent), true);
+  assert.equal(userContent[0].type, 'text');
+  assert.equal(userContent[1].type, 'image_url');
+});
+
+test('WorkspaceManager.buildPreviewHtml injects safe runtime error postMessage bridge', () => {
+  const wm = new WorkspaceManager();
+  const html = wm.buildPreviewHtml([
+    {
+      path: 'index.html',
+      language: 'html',
+      content: '<!doctype html><html><head><title>App</title></head><body><h1>Hi</h1></body></html>',
+    },
+  ]);
+  assert.ok(html);
+  assert.match(html, /data-tac-bridge="1"/);
+  assert.match(html, /tac-preview-error/);
+});
+

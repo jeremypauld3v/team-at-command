@@ -4,6 +4,7 @@ import type {
   AiProviderId,
   ArtifactType,
   CodeFile,
+  ImageAttachment,
   PlaybookRule,
   ProjectTask,
   ReasoningEffort,
@@ -22,6 +23,7 @@ export interface RunAgentInput {
   playbook: PlaybookRule[];
   bossRevisionNote?: string;
   existingFiles?: CodeFile[];
+  attachments?: ImageAttachment[];
   artifactType: ArtifactType;
   provider: AiProviderId;
   apiKey: string;
@@ -73,6 +75,12 @@ function buildPlaybookBlock(playbook: PlaybookRule[]): string {
     .join('\n')}`;
 }
 
+export function extractBase64Image(dataUrl: string): { mimeType: string; data: string } | null {
+  const m = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+  if (!m) return null;
+  return { mimeType: m[1], data: m[2] };
+}
+
 export function parseMultiFileBlocks(text: string): CodeFile[] {
   const files: CodeFile[] = [];
   const seen = new Set<string>();
@@ -109,6 +117,7 @@ export interface ProviderCallParams {
   model: string;
   systemInstruction: string;
   prompt: string;
+  attachments?: ImageAttachment[];
   temperature: number;
   maxOutputTokens: number;
   timeoutMs: number;
@@ -138,9 +147,9 @@ function buildGeminiThinkingConfig(model: string, effort?: ReasoningEffort): Rec
 
 /**
  * Unified multi-AI completion adapter supporting:
- * - Google Gemini (@google/genai) with native thinkingLevel (LOW/MEDIUM/HIGH/EXTRA_HIGH) / thinkingBudget
- * - Anthropic Claude (Messages REST API) with extended thinking
- * - OpenAI, OpenRouter, DeepSeek, & Local Ollama / LM Studio with reasoning_effort / reasoning
+ * - Google Gemini (@google/genai) with native thinkingLevel (LOW/MEDIUM/HIGH/EXTRA_HIGH) / thinkingBudget & inlineData Vision
+ * - Anthropic Claude (Messages REST API) with extended thinking & base64 Vision
+ * - OpenAI, OpenRouter, DeepSeek, & Local Ollama / LM Studio with reasoning_effort / reasoning & image_url Vision
  */
 export async function callAiProvider(
   params: ProviderCallParams,
@@ -157,11 +166,28 @@ export async function callAiProvider(
         : params.maxOutputTokens;
   const effectiveTimeoutMs =
     effort === 'xhigh' ? Math.max(params.timeoutMs, 180_000) : params.timeoutMs;
+  const validAttachments = (params.attachments ?? [])
+    .map((a) => ({ att: a, parsed: extractBase64Image(a.dataUrl) }))
+    .filter((x): x is { att: ImageAttachment; parsed: { mimeType: string; data: string } } => Boolean(x.parsed));
 
   // 1. GOOGLE GEMINI
   if (params.provider === 'gemini') {
     const ai = new GoogleGenAI({ apiKey: params.apiKey.trim() });
     const thinkingConfig = buildGeminiThinkingConfig(params.model, effort);
+    const geminiContents = validAttachments.length
+      ? [
+          {
+            role: 'user',
+            parts: [
+              { text: params.prompt },
+              ...validAttachments.map((x) => ({
+                inlineData: { mimeType: x.parsed.mimeType, data: x.parsed.data },
+              })),
+            ],
+          },
+        ]
+      : params.prompt;
+
     const callGemini = async (customThinking?: Record<string, unknown>) => {
       const cfg: Record<string, unknown> = {
         systemInstruction: params.systemInstruction,
@@ -174,7 +200,7 @@ export async function callAiProvider(
       return withTimeout(
         ai.models.generateContent({
           model: params.model,
-          contents: params.prompt,
+          contents: geminiContents,
           config: cfg,
         }),
         effectiveTimeoutMs,
@@ -220,12 +246,26 @@ export async function callAiProvider(
     const budgetTokens =
       effort === 'low' ? 1024 : effort === 'medium' ? 4096 : effort === 'high' ? 10240 : 20480;
 
+    const anthropicUserContent: unknown = validAttachments.length
+      ? [
+          ...validAttachments.map((x) => ({
+            type: 'image',
+            source: {
+              type: 'base64',
+              media_type: x.parsed.mimeType,
+              data: x.parsed.data,
+            },
+          })),
+          { type: 'text', text: params.prompt },
+        ]
+      : params.prompt;
+
     const sendAnthropic = async (useThinking: boolean) => {
       const body: Record<string, unknown> = {
         model: params.model,
         max_tokens: useThinking ? Math.max(effectiveMaxTokens, budgetTokens + 2048) : effectiveMaxTokens,
         system: params.systemInstruction,
-        messages: [{ role: 'user', content: params.prompt }],
+        messages: [{ role: 'user', content: anthropicUserContent }],
       };
       if (useThinking) {
         body.thinking = { type: 'enabled', budget_tokens: budgetTokens };
@@ -285,14 +325,28 @@ export async function callAiProvider(
     headers['X-Title'] = 'TeamAtCommand (TAC)';
   }
 
-  const sendOpenAiCompat = async (effortToSend?: 'low' | 'medium' | 'high' | 'xhigh') => {
+  const sendOpenAiCompat = async (
+    effortToSend?: 'low' | 'medium' | 'high' | 'xhigh',
+    includeVision = true
+  ) => {
+    const userContent: unknown =
+      includeVision && validAttachments.length
+        ? [
+            { type: 'text', text: params.prompt },
+            ...validAttachments.map((x) => ({
+              type: 'image_url',
+              image_url: { url: x.att.dataUrl },
+            })),
+          ]
+        : params.prompt;
+
     const body: Record<string, unknown> = {
       model: params.model,
       temperature: params.temperature,
       max_tokens: effectiveMaxTokens,
       messages: [
         { role: 'system', content: params.systemInstruction },
-        { role: 'user', content: params.prompt },
+        { role: 'user', content: userContent },
       ],
     };
     if (effortToSend) {
@@ -313,12 +367,15 @@ export async function callAiProvider(
     );
   };
 
-  let res = await sendOpenAiCompat(effort);
+  let res = await sendOpenAiCompat(effort, true);
   if (!res.ok && res.status === 400 && effort === 'xhigh') {
-    res = await sendOpenAiCompat('high');
+    res = await sendOpenAiCompat('high', true);
   }
   if (!res.ok && res.status === 400 && effort) {
-    res = await sendOpenAiCompat(undefined);
+    res = await sendOpenAiCompat(undefined, true);
+  }
+  if (!res.ok && res.status === 400 && validAttachments.length) {
+    res = await sendOpenAiCompat(undefined, false);
   }
 
   const data = (await res.json().catch(() => ({}))) as {
@@ -424,6 +481,7 @@ export class AgentRunner {
             model,
             systemInstruction,
             prompt,
+            attachments: input.attachments,
             temperature: input.artifactType === 'code-bundle' ? 0.35 : 0.7,
             maxOutputTokens: input.artifactType === 'code-bundle' ? 16384 : 6144,
             timeoutMs: input.artifactType === 'code-bundle' ? 150_000 : 60_000,
@@ -576,6 +634,7 @@ Fix every error above so that:
   async chatWithAgent(params: {
     agent: AgentProfile;
     message: string;
+    attachments?: ImageAttachment[];
     playbook: PlaybookRule[];
     projectContext: string;
     provider: AiProviderId;
@@ -592,7 +651,7 @@ Fix every error above so that:
     }
 
     const modelsToTry = this.getModelsToTry(params.provider, params.preferredModel);
-    const fullPrompt = `Active Project Context:\n${params.projectContext || 'No active project yet.'}\n\nBoss says directly to you:\n"${params.message}"\n\nReply concisely (2-4 sentences) in character as ${params.agent.name} (${params.agent.role}). You may respond naturally in English or Taglish matching the Boss's language.`;
+    const fullPrompt = `Active Project Context:\n${params.projectContext || 'No active project yet.'}\n\nBoss says directly to you:\n"${params.message || 'Please inspect the attached image(s).'}"\n\nReply concisely (2-4 sentences) in character as ${params.agent.name} (${params.agent.role}). You may respond naturally in English or Taglish matching the Boss's language.`;
     const systemInstruction = `${params.agent.systemPrompt}${buildPlaybookBlock(params.playbook)}`;
     let lastError = 'AI chat request failed.';
 
@@ -606,9 +665,10 @@ Fix every error above so that:
             model,
             systemInstruction,
             prompt: fullPrompt,
+            attachments: params.attachments,
             temperature: 0.7,
             maxOutputTokens: 2048,
-            timeoutMs: 35_000,
+            timeoutMs: 45_000,
             reasoningEffort: params.reasoningEffort,
           },
           this.fetchImpl

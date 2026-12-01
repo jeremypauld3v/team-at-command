@@ -5,15 +5,18 @@ import type {
   AiProviderId,
   BlueprintId,
   BossApproval,
+  BuildMode,
   CodeFile,
   CompanyStateSnapshot,
   ExecutionTargetUpdate,
   FileDiffEntry,
   FileDiffLine,
+  ImageAttachment,
   IntegrationConfigPublic,
   IntegrationDeliveryLog,
   IntegrationProvider,
   IntegrationUpdateInput,
+  LiveStreamStatus,
   ProjectArtifact,
   ProjectRecord,
   ProjectTask,
@@ -370,20 +373,46 @@ function buildProviderKeyStatuses(keys: Record<AiProviderId, string>): Record<Ai
 function buildPreviewHtml(files: CodeFile[]): string | null {
   const index = files.find((f) => f.path === 'index.html');
   if (!index) return null;
+  const byPath = new Map(files.map((f) => [f.path.replace(/^\.\//, ''), f.content]));
   let html = index.content;
-  const css = files.find((f) => f.path.endsWith('.css'));
-  if (css) {
-    html = html.replace(/<link[^>]*href=["']\.?\/?styles\.css["'][^>]*>/i, `<style>\n${css.content}\n</style>`);
-  }
-  const core = files.find((f) => f.path === 'core.mjs');
-  const appJs = files.find((f) => f.path === 'app.js');
-  if (appJs) {
-    const strippedCore = core ? core.content.replace(/export\s+/g, '') : '';
-    const strippedApp = appJs.content.replace(/import\s+[^;]+from\s+['"][^'"]+['"];?/g, '');
-    html = html.replace(
-      /<script[^>]*src=["']\.?\/?app\.js["'][^>]*><\/script>/i,
-      `<script>\n${strippedCore}\n${strippedApp}\n</script>`
-    );
+
+  html = html.replace(
+    /<link\b[^>]*href=["']([^"']+)["'][^>]*\/?>/gi,
+    (match, href: string) => {
+      const key = href.replace(/^\.\//, '');
+      const css = byPath.get(key);
+      return css !== undefined ? `<style data-file="${key}">\n${css}\n</style>` : match;
+    }
+  );
+
+  html = html.replace(
+    /<script\b([^>]*)src=["']([^"']+)["']([^>]*)>\s*<\/script>/gi,
+    (match, before: string, src: string, after: string) => {
+      const key = src.replace(/^\.\//, '');
+      const js = byPath.get(key);
+      if (js === undefined) return match;
+      const attrs = `${before} ${after}`.toLowerCase();
+      const cleanedJs = js
+        .replace(/^\s*import\s+[\s\S]*?from\s+['"][^'"]+['"];?\s*$/gm, '')
+        .replace(/^\s*export\s+(default\s+)?/gm, '');
+      const coreMatch = js.match(/from\s+['"]\.\/([^'"]+)['"]/);
+      const coreKey = coreMatch?.[1] || (byPath.has('core.mjs') ? 'core.mjs' : '');
+      const coreContent =
+        coreKey && coreKey !== key && (attrs.includes('module') || Boolean(coreMatch))
+          ? byPath.get(coreKey)
+          : undefined;
+      const cleanedCore = coreContent
+        ? coreContent.replace(/^\s*export\s+(default\s+)?/gm, '') + '\n'
+        : '';
+      return `<script data-file="${key}">\n${cleanedCore}${cleanedJs}\n</script>`;
+    }
+  );
+
+  const bridgeScript = `<script data-tac-bridge="1">(function(){function s(m,u,l){try{window.parent.postMessage({type:"tac-preview-error",message:String(m||"Runtime error"),source:String(u||""),line:Number(l||0)},"*");}catch(_e){}}window.addEventListener("error",function(e){s(e.message||(e.error&&e.error.message)||"Uncaught error",e.filename||"",e.lineno||0);});window.addEventListener("unhandledrejection",function(e){var r=e.reason;s("Unhandled Promise rejection: "+(r&&r.message?r.message:String(r)),"",0);});var ce=console.error;console.error=function(){try{var p=[];for(var i=0;i<arguments.length;i++){var a=arguments[i];p.push(a instanceof Error?(a.stack||a.message):typeof a==="object"?JSON.stringify(a):String(a));}s(p.join(" "),"console.error",0);}catch(_e){}if(ce)return ce.apply(console,arguments);};})();</script>`;
+  if (/<head[^>]*>/i.test(html)) {
+    html = html.replace(/<head[^>]*>/i, (m) => `${m}\n${bridgeScript}`);
+  } else {
+    html = `${bridgeScript}\n${html}`;
   }
   return html;
 }
@@ -523,6 +552,67 @@ function buildMobileGeminiThinkingConfig(
   return undefined;
 }
 
+function extractDataUrlParts(dataUrl: string): { mimeType: string; data: string } | null {
+  const m = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+  if (!m) return null;
+  return { mimeType: m[1], data: m[2] };
+}
+
+function getStreamingFetch(provider: AiProviderId): typeof fetch {
+  if (typeof window !== 'undefined' && provider !== 'ollama') {
+    const capFetch = (window as unknown as { CapacitorWebFetch?: typeof fetch }).CapacitorWebFetch;
+    if (typeof capFetch === 'function') {
+      return capFetch.bind(window);
+    }
+  }
+  return fetch.bind(globalThis);
+}
+
+async function consumeSseResponse(
+  res: Response,
+  onEventJson: (obj: Record<string, unknown>) => void
+): Promise<void> {
+  if (!res.body) throw new Error('ReadableStream body unavailable');
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    const lines = buf.split('\n');
+    buf = lines.pop() ?? '';
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line.startsWith('data:')) continue;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+      try {
+        onEventJson(JSON.parse(payload) as Record<string, unknown>);
+      } catch {
+        // ignore partial/comment event
+      }
+    }
+  }
+  const tail = buf.trim();
+  if (tail.startsWith('data:')) {
+    const payload = tail.slice(5).trim();
+    if (payload && payload !== '[DONE]') {
+      try {
+        onEventJson(JSON.parse(payload) as Record<string, unknown>);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export interface StreamChunkUpdate {
+  phase: 'thinking' | 'writing';
+  thoughtText: string;
+  outputText: string;
+}
+
 async function callDirectAiProvider(params: {
   provider: AiProviderId;
   apiKey: string;
@@ -530,8 +620,10 @@ async function callDirectAiProvider(params: {
   model: string;
   systemPrompt: string;
   userPrompt: string;
+  attachments?: ImageAttachment[];
   maxTokens?: number;
   reasoningEffort?: ReasoningEffort;
+  onStream?: (update: StreamChunkUpdate) => void;
 }): Promise<{ text: string; tokens: number; costUsd: number; modelUsed: string }> {
   const spec = AI_PROVIDERS[params.provider];
   if (spec.needsApiKey && !params.apiKey.trim()) {
@@ -546,11 +638,95 @@ async function callDirectAiProvider(params: {
       : effort === 'high'
         ? Math.max(baseMax, 8192)
         : baseMax;
+  const validAttachments = (params.attachments ?? [])
+    .map((a) => ({ att: a, parsed: extractDataUrlParts(a.dataUrl) }))
+    .filter((x): x is { att: ImageAttachment; parsed: { mimeType: string; data: string } } => Boolean(x.parsed));
+
+  const canStream =
+    Boolean(params.onStream) &&
+    typeof ReadableStream !== 'undefined' &&
+    !(params.provider === 'ollama' && typeof window !== 'undefined' && (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.());
 
   if (params.provider === 'gemini') {
-    const url = `${base}/v1beta/models/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(params.apiKey.trim())}`;
     const thinkingConfig = buildMobileGeminiThinkingConfig(params.model, effort);
+    const userParts: Array<Record<string, unknown>> = [
+      { text: params.userPrompt },
+      ...validAttachments.map((x) => ({
+        inlineData: { mimeType: x.parsed.mimeType, data: x.parsed.data },
+      })),
+    ];
 
+    if (canStream) {
+      const streamUrl = `${base}/v1beta/models/${encodeURIComponent(params.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(params.apiKey.trim())}`;
+      const sFetch = getStreamingFetch('gemini');
+      const postStream = async (customThinking?: Record<string, unknown>, includeThoughts = true) => {
+        const generationConfig: Record<string, unknown> = {
+          temperature: 0.4,
+          maxOutputTokens: maxTokens,
+        };
+        if (customThinking) {
+          generationConfig.thinkingConfig = includeThoughts
+            ? { ...customThinking, includeThoughts: true }
+            : customThinking;
+        }
+        return sFetch(streamUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: params.systemPrompt }] },
+            contents: [{ role: 'user', parts: userParts }],
+            generationConfig,
+          }),
+        });
+      };
+
+      let sRes: Response | null = null;
+      try {
+        sRes = await postStream(thinkingConfig, true);
+        if (!sRes.ok && sRes.status === 400 && effort === 'xhigh') {
+          sRes = await postStream(buildMobileGeminiThinkingConfig(params.model, 'high'), true);
+        }
+        if (!sRes.ok && sRes.status === 400 && thinkingConfig) {
+          sRes = await postStream(undefined, false);
+        }
+      } catch (err) {
+        // If CapacitorWebFetch hit a WebView quirk while native fetch works, fall through only if CapacitorWebFetch is active
+        const hasCapFetch = typeof window !== 'undefined' && Boolean((window as unknown as { CapacitorWebFetch?: unknown }).CapacitorWebFetch);
+        if (!hasCapFetch) throw err;
+        sRes = null;
+      }
+
+      if (sRes && sRes.ok && sRes.body && (sRes.headers.get('content-type') || '').includes('event-stream')) {
+        let thoughtAcc = '';
+        let outAcc = '';
+        let totalTokens = 0;
+        await consumeSseResponse(sRes, (obj) => {
+          const cands = obj.candidates as Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }> | undefined;
+          const parts = cands?.[0]?.content?.parts ?? [];
+          for (const p of parts) {
+            if (p.thought && typeof p.text === 'string') {
+              thoughtAcc += p.text;
+              params.onStream?.({ phase: 'thinking', thoughtText: thoughtAcc, outputText: outAcc });
+            } else if (typeof p.text === 'string' && p.text) {
+              outAcc += p.text;
+              params.onStream?.({ phase: 'writing', thoughtText: thoughtAcc, outputText: outAcc });
+            }
+          }
+          const usage = obj.usageMetadata as { totalTokenCount?: number } | undefined;
+          if (usage?.totalTokenCount) totalTokens = Number(usage.totalTokenCount);
+        });
+        const cleanOut = (outAcc || thoughtAcc).trim();
+        if (cleanOut) {
+          const tokens = totalTokens || Math.ceil((cleanOut.length + thoughtAcc.length) / 3);
+          return { text: cleanOut, tokens, costUsd: (tokens / 1_000_000) * 0.45, modelUsed: params.model };
+        }
+      } else if (sRes && !sRes.ok) {
+        const errData = await sRes.json().catch(() => ({}));
+        throw new Error((errData as { error?: { message?: string } })?.error?.message || `Gemini HTTP ${sRes.status}`);
+      }
+    }
+
+    const url = `${base}/v1beta/models/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(params.apiKey.trim())}`;
     const postGemini = async (customThinking?: Record<string, unknown>) => {
       const generationConfig: Record<string, unknown> = {
         temperature: 0.4,
@@ -564,7 +740,7 @@ async function callDirectAiProvider(params: {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: params.systemPrompt }] },
-          contents: [{ role: 'user', parts: [{ text: params.userPrompt }] }],
+          contents: [{ role: 'user', parts: userParts }],
           generationConfig,
         }),
       });
@@ -601,18 +777,29 @@ async function callDirectAiProvider(params: {
     );
     const budgetTokens =
       effort === 'low' ? 1024 : effort === 'medium' ? 4096 : effort === 'high' ? 10240 : 20480;
+    const anthropicUserContent: unknown = validAttachments.length
+      ? [
+          ...validAttachments.map((x) => ({
+            type: 'image',
+            source: { type: 'base64', media_type: x.parsed.mimeType, data: x.parsed.data },
+          })),
+          { type: 'text', text: params.userPrompt },
+        ]
+      : params.userPrompt;
 
-    const postAnthropic = async (useThinking: boolean) => {
+    const postAnthropic = async (useThinking: boolean, stream = false) => {
       const body: Record<string, unknown> = {
         model: params.model,
         max_tokens: useThinking ? Math.max(maxTokens, budgetTokens + 2048) : maxTokens,
         system: params.systemPrompt,
-        messages: [{ role: 'user', content: params.userPrompt }],
+        messages: [{ role: 'user', content: anthropicUserContent }],
       };
       if (useThinking) {
         body.thinking = { type: 'enabled', budget_tokens: budgetTokens };
       }
-      return fetch(`${base}/messages`, {
+      if (stream) body.stream = true;
+      const fn = stream ? getStreamingFetch('anthropic') : fetch;
+      return fn(`${base}/messages`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -624,9 +811,44 @@ async function callDirectAiProvider(params: {
       });
     };
 
-    let res = await postAnthropic(supportsThinking);
+    if (canStream) {
+      let sRes = await postAnthropic(supportsThinking, true);
+      if (!sRes.ok && sRes.status === 400 && supportsThinking) {
+        sRes = await postAnthropic(false, true);
+      }
+      if (sRes.ok && sRes.body && (sRes.headers.get('content-type') || '').includes('event-stream')) {
+        let thoughtAcc = '';
+        let outAcc = '';
+        let inTok = 0;
+        let outTok = 0;
+        await consumeSseResponse(sRes, (obj) => {
+          const delta = obj.delta as { type?: string; thinking?: string; text?: string } | undefined;
+          if (delta?.type === 'thinking_delta' && delta.thinking) {
+            thoughtAcc += delta.thinking;
+            params.onStream?.({ phase: 'thinking', thoughtText: thoughtAcc, outputText: outAcc });
+          } else if (delta?.type === 'text_delta' && delta.text) {
+            outAcc += delta.text;
+            params.onStream?.({ phase: 'writing', thoughtText: thoughtAcc, outputText: outAcc });
+          }
+          const msgUsage = (obj.message as { usage?: { input_tokens?: number } } | undefined)?.usage;
+          if (msgUsage?.input_tokens) inTok = msgUsage.input_tokens;
+          const topUsage = obj.usage as { output_tokens?: number } | undefined;
+          if (topUsage?.output_tokens) outTok = topUsage.output_tokens;
+        });
+        const clean = outAcc.trim();
+        if (clean) {
+          const tokens = inTok + outTok || Math.ceil(clean.length / 3);
+          return { text: clean, tokens, costUsd: (tokens / 1_000_000) * 3.0, modelUsed: params.model };
+        }
+      } else if (!sRes.ok) {
+        const errData = await sRes.json().catch(() => ({}));
+        throw new Error((errData as { error?: { message?: string } })?.error?.message || `Anthropic HTTP ${sRes.status}`);
+      }
+    }
+
+    let res = await postAnthropic(supportsThinking, false);
     if (!res.ok && res.status === 400 && supportsThinking) {
-      res = await postAnthropic(false);
+      res = await postAnthropic(false, false);
     }
 
     const data = await res.json().catch(() => ({}));
@@ -651,16 +873,32 @@ async function callDirectAiProvider(params: {
     headers['X-Title'] = 'TeamAtCommand Mobile';
   }
 
-  const postOpenAiCompat = async (effortToSend?: 'low' | 'medium' | 'high' | 'xhigh') => {
+  const postOpenAiCompat = async (
+    effortToSend?: 'low' | 'medium' | 'high' | 'xhigh',
+    includeVision = true,
+    stream = false
+  ) => {
+    const userContent: unknown =
+      includeVision && validAttachments.length
+        ? [
+            { type: 'text', text: params.userPrompt },
+            ...validAttachments.map((x) => ({
+              type: 'image_url',
+              image_url: { url: x.att.dataUrl },
+            })),
+          ]
+        : params.userPrompt;
+
     const body: Record<string, unknown> = {
       model: params.model,
       max_tokens: maxTokens,
       temperature: 0.4,
       messages: [
         { role: 'system', content: params.systemPrompt },
-        { role: 'user', content: params.userPrompt },
+        { role: 'user', content: userContent },
       ],
     };
+    if (stream) body.stream = true;
     if (effortToSend) {
       if (params.provider === 'openrouter') {
         body.reasoning = { effort: effortToSend };
@@ -668,19 +906,70 @@ async function callDirectAiProvider(params: {
         body.reasoning_effort = effortToSend;
       }
     }
-    return fetch(`${base}/chat/completions`, {
+    const fn = stream ? getStreamingFetch(params.provider) : fetch;
+    return fn(`${base}/chat/completions`, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
     });
   };
 
-  let res = await postOpenAiCompat(effort);
+  if (canStream) {
+    try {
+      let sRes = await postOpenAiCompat(effort, true, true);
+      if (!sRes.ok && sRes.status === 400 && effort === 'xhigh') {
+        sRes = await postOpenAiCompat('high', true, true);
+      }
+      if (!sRes.ok && sRes.status === 400 && effort) {
+        sRes = await postOpenAiCompat(undefined, true, true);
+      }
+      if (!sRes.ok && sRes.status === 400 && validAttachments.length) {
+        sRes = await postOpenAiCompat(undefined, false, true);
+      }
+      if (sRes.ok && sRes.body && (sRes.headers.get('content-type') || '').includes('event-stream')) {
+        let thoughtAcc = '';
+        let outAcc = '';
+        let totalTokens = 0;
+        await consumeSseResponse(sRes, (obj) => {
+          const choices = obj.choices as Array<{ delta?: { content?: string; reasoning_content?: string; reasoning?: string } }> | undefined;
+          const delta = choices?.[0]?.delta;
+          const rTxt = delta?.reasoning_content || delta?.reasoning || '';
+          if (rTxt) {
+            thoughtAcc += rTxt;
+            params.onStream?.({ phase: 'thinking', thoughtText: thoughtAcc, outputText: outAcc });
+          }
+          if (delta?.content) {
+            outAcc += delta.content;
+            params.onStream?.({ phase: 'writing', thoughtText: thoughtAcc, outputText: outAcc });
+          }
+          const usage = obj.usage as { total_tokens?: number } | undefined;
+          if (usage?.total_tokens) totalTokens = Number(usage.total_tokens);
+        });
+        const clean = outAcc.trim();
+        if (clean) {
+          const tokens = totalTokens || Math.ceil((clean.length + thoughtAcc.length) / 3);
+          const costUsd = params.provider === 'ollama' ? 0 : (tokens / 1_000_000) * 0.6;
+          return { text: clean, tokens, costUsd, modelUsed: params.model };
+        }
+      } else if (!sRes.ok) {
+        const errData = await sRes.json().catch(() => ({}));
+        throw new Error((errData as { error?: { message?: string } })?.error?.message || `${spec.label} HTTP ${sRes.status}`);
+      }
+    } catch (err) {
+      const hasCapFetch = typeof window !== 'undefined' && Boolean((window as unknown as { CapacitorWebFetch?: unknown }).CapacitorWebFetch);
+      if (!hasCapFetch) throw err;
+    }
+  }
+
+  let res = await postOpenAiCompat(effort, true, false);
   if (!res.ok && res.status === 400 && effort === 'xhigh') {
-    res = await postOpenAiCompat('high');
+    res = await postOpenAiCompat('high', true, false);
   }
   if (!res.ok && res.status === 400 && effort) {
-    res = await postOpenAiCompat(undefined);
+    res = await postOpenAiCompat(undefined, true, false);
+  }
+  if (!res.ok && res.status === 400 && validAttachments.length) {
+    res = await postOpenAiCompat(undefined, false, false);
   }
 
   const data = await res.json().catch(() => ({}));
@@ -729,8 +1018,10 @@ async function callDirectAiWithFallback(params: {
   fallbackModel?: string;
   systemPrompt: string;
   userPrompt: string;
+  attachments?: ImageAttachment[];
   maxTokens?: number;
   reasoningEffort?: ReasoningEffort;
+  onStream?: (update: StreamChunkUpdate) => void;
   onRetry?: (attempt: number, maxAttempts: number, reason: string) => void;
 }): Promise<{ text: string; tokens: number; costUsd: number; modelUsed: string }> {
   const candidates =
@@ -752,25 +1043,20 @@ async function callDirectAiWithFallback(params: {
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
 
-        // Never retry other models on explicit invalid API key / auth failure
         if (isAuthFailureMessage(msg)) {
           throw err;
         }
 
-        // Transient DNS / Wi-Fi blip / Android HttpURLConnection drop / 429 / 5xx:
-        // Retry the SAME chosen model with exponential backoff instead of instantly failing!
         if (isTransientNetworkOrServerError(msg) && attempt < maxRetries) {
           params.onRetry?.(attempt + 1, maxRetries, msg);
           await waitForRetryBackoff(retryDelaysMs[attempt] ?? 4000);
           continue;
         }
 
-        // If the primary model exhausted network retries (offline / DNS down), don't spam 5 more models
         if (isTransientNetworkOrServerError(msg)) {
           throw new Error(`Network/API connection dropped (${msg}). Check internet and tap Retry.`);
         }
 
-        // Model-specific error (e.g., unsupported model / empty output): try next fallback model
         break;
       }
     }
@@ -784,6 +1070,10 @@ class MobileLocalEngine {
   private projectAgentStates: Record<string, Record<string, ProjectAgentVisualState>> = {};
   private secrets: LocalSecrets;
   private listeners = new Set<(snap: CompanyStateSnapshot) => void>();
+  private liveStreams: Record<string, LiveStreamStatus> = {};
+  private streamListeners = new Set<(streams: Record<string, LiveStreamStatus>) => void>();
+  private lastStreamEmitAt = 0;
+  private pendingStreamTimer: number | null = null;
   private projectRunTokens = new Map<string, number>();
   private readyPromise: Promise<void>;
 
@@ -808,6 +1098,69 @@ class MobileLocalEngine {
 
   ready(): Promise<void> {
     return this.readyPromise;
+  }
+
+  subscribeLiveStreams(listener: (streams: Record<string, LiveStreamStatus>) => void): () => void {
+    this.streamListeners.add(listener);
+    listener({ ...this.liveStreams });
+    return () => this.streamListeners.delete(listener);
+  }
+
+  getLiveStreams(): Record<string, LiveStreamStatus> {
+    return { ...this.liveStreams };
+  }
+
+  private emitLiveStreams(immediate = false) {
+    const flushNow = () => {
+      this.pendingStreamTimer = null;
+      this.lastStreamEmitAt = Date.now();
+      const snap = { ...this.liveStreams };
+      this.streamListeners.forEach((fn) => fn(snap));
+    };
+    if (immediate || typeof window === 'undefined') {
+      if (this.pendingStreamTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(this.pendingStreamTimer);
+      }
+      flushNow();
+      return;
+    }
+    const elapsed = Date.now() - this.lastStreamEmitAt;
+    if (elapsed >= 140) {
+      flushNow();
+    } else if (this.pendingStreamTimer === null) {
+      this.pendingStreamTimer = window.setTimeout(flushNow, 140 - elapsed);
+    }
+  }
+
+  private updateLiveStream(
+    projectId: string,
+    agentId: string,
+    agentName: string,
+    taskTitle: string,
+    startedAt: number,
+    update: StreamChunkUpdate
+  ) {
+    this.liveStreams[projectId] = {
+      projectId,
+      agentId,
+      agentName,
+      taskTitle,
+      phase: update.phase,
+      thoughtText: update.thoughtText.slice(-1800),
+      outputText: update.outputText.slice(-2400),
+      thoughtChars: update.thoughtText.length,
+      outputChars: update.outputText.length,
+      startedAt,
+      updatedAt: Date.now(),
+    };
+    this.emitLiveStreams(false);
+  }
+
+  private clearLiveStream(projectId: string) {
+    if (this.liveStreams[projectId]) {
+      delete this.liveStreams[projectId];
+      this.emitLiveStreams(true);
+    }
   }
 
   private normalizeColdSnapshot(snap: CompanyStateSnapshot): CompanyStateSnapshot {
@@ -1442,8 +1795,13 @@ class MobileLocalEngine {
     }
   }
 
-  async startProject(goal: string, title?: string): Promise<{ state: CompanyStateSnapshot }> {
-    const cleanGoal = goal.trim();
+  async startProject(
+    goal: string,
+    title?: string,
+    options?: { buildMode?: BuildMode; attachments?: ImageAttachment[] }
+  ): Promise<{ state: CompanyStateSnapshot }> {
+    const cleanGoal =
+      goal.trim() || (options?.attachments?.length ? 'Build app from attached reference image(s).' : '');
     if (!cleanGoal) throw new Error('Please enter a project command.');
 
     const prov = this.state.settings.aiProvider || 'gemini';
@@ -1457,6 +1815,7 @@ class MobileLocalEngine {
 
     const bpId = this.state.company.blueprintId;
     const bp = BLUEPRINTS[bpId];
+    const buildMode: BuildMode = options?.buildMode === 'fast' ? 'fast' : 'full';
     const projectId = uid('proj');
     const project: ProjectRecord = {
       id: projectId,
@@ -1464,6 +1823,8 @@ class MobileLocalEngine {
       title: (title || cleanGoal).slice(0, 48),
       goal: cleanGoal,
       status: 'active',
+      buildMode,
+      attachments: options?.attachments,
       totalTokens: 0,
       totalCostUsd: 0,
       createdAt: nowIso(),
@@ -1475,7 +1836,23 @@ class MobileLocalEngine {
     this.ensureProjectVisuals(this.state, projectId);
     this.applyProjectAgentVisuals(this.state, projectId);
 
-    const tasks: ProjectTask[] = bp.stages.map((st, idx) => {
+    const selectedStages =
+      buildMode === 'fast'
+        ? (() => {
+            const codeStage = bp.stages.find((s) => s.kind === 'code');
+            const qaStage = bp.stages.find((s) => s.kind === 'qa');
+            if (codeStage && qaStage) {
+              return [
+                { ...codeStage, gate: undefined },
+                { ...qaStage, gate: undefined },
+              ];
+            }
+            const last = bp.stages[bp.stages.length - 1];
+            return last ? [{ ...last, gate: undefined }] : bp.stages;
+          })()
+        : bp.stages;
+
+    const tasks: ProjectTask[] = selectedStages.map((st, idx) => {
       const ag = this.state.agents[st.roleIdx % this.state.agents.length];
       return {
         id: uid('task'),
@@ -1488,6 +1865,9 @@ class MobileLocalEngine {
         revisionCount: 0,
         maxRevisions: this.state.settings.maxLoopTurns,
         artifactId: null,
+        stageKind: st.kind,
+        stageGate: st.gate,
+        attachments: idx === 0 ? options?.attachments : undefined,
         createdAt: nowIso(),
         updatedAt: nowIso(),
       };
@@ -1503,15 +1883,25 @@ class MobileLocalEngine {
       lastTestRun: null,
     };
 
-    this.pushActivity(null, 'You (CEO)', 'info', `[${project.title}] Launched new project`);
+    this.pushActivity(
+      null,
+      'You (CEO)',
+      'info',
+      `[${project.title}] Launched ${buildMode === 'fast' ? 'Fast Build' : 'new'} project (${tasks.length} stages)`
+    );
     this.persistAndEmit();
 
     void this.runPipelineFromStage(bpId, projectId, 0);
     return { state: this.getSnapshot() };
   }
 
-  async followUpProject(projectId: string, instruction: string): Promise<{ state: CompanyStateSnapshot }> {
-    const clean = instruction.trim();
+  async followUpProject(
+    projectId: string,
+    instruction: string,
+    attachments?: ImageAttachment[]
+  ): Promise<{ state: CompanyStateSnapshot }> {
+    const clean =
+      instruction.trim() || (attachments?.length ? 'Apply the attached visual reference / fix.' : '');
     if (!clean) throw new Error('Please enter a follow-up instruction.');
 
     const prov = this.state.settings.aiProvider || 'gemini';
@@ -1547,6 +1937,8 @@ class MobileLocalEngine {
       revisionCount: 0,
       maxRevisions: bpState.settings.maxLoopTurns,
       artifactId: null,
+      stageKind: 'code',
+      attachments,
       createdAt: nowIso(),
       updatedAt: nowIso(),
     };
@@ -1576,8 +1968,17 @@ class MobileLocalEngine {
     this.pushActivityTo(bpState, builder.id, builder.name, 'info', `[${proj.title}] Follow-Up #${followUpNum}: "${clean}"`);
     this.persistAndEmit();
 
-    void this.runFollowUpIteration(bpId, projectId, task.id, builder.id, clean);
+    void this.runFollowUpIteration(bpId, projectId, task.id, builder.id, clean, attachments);
     return { state: this.getSnapshot() };
+  }
+
+  async autoFixRuntimeErrors(projectId: string, errors: string[]): Promise<{ state: CompanyStateSnapshot }> {
+    const cleanErrors = errors.map((e) => e.trim()).filter(Boolean).slice(0, 8);
+    if (!cleanErrors.length) throw new Error('No runtime errors reported.');
+    const prompt = `Fix these runtime preview errors immediately while keeping all existing features working:\n${cleanErrors
+      .map((e, i) => `${i + 1}. ${e}`)
+      .join('\n')}`;
+    return this.followUpProject(projectId, prompt);
   }
 
   private async runFollowUpIteration(
@@ -1585,7 +1986,8 @@ class MobileLocalEngine {
     projectId: string,
     taskId: string,
     agentId: string,
-    instruction: string
+    instruction: string,
+    attachments?: ImageAttachment[]
   ) {
     const myRun = this.nextProjectRunToken(projectId);
     const bpState = this.blueprints[bpId];
@@ -1594,6 +1996,13 @@ class MobileLocalEngine {
     const task = bpState.tasks.find((t) => t.id === taskId);
     const agent = bpState.agents.find((a) => a.id === agentId) ?? bpState.agents[0];
     if (!proj || !task || !agent) return;
+
+    const startedAt = Date.now();
+    this.updateLiveStream(projectId, agent.id, agent.name, task.title, startedAt, {
+      phase: 'thinking',
+      thoughtText: '',
+      outputText: '',
+    });
 
     try {
       const ws = bpState.workspaces[projectId];
@@ -1625,8 +2034,13 @@ class MobileLocalEngine {
         fallbackModel: this.state.settings.fastModel,
         systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}\nOutput updated multi-file code using fenced blocks with file:<path> headers:\n\`\`\`file:index.html\n...\n\`\`\`\n\`\`\`file:styles.css\n...\n\`\`\`\n\`\`\`file:core.mjs\n...\n\`\`\`\n\`\`\`file:app.js\n...\n\`\`\`\n\`\`\`file:tests/app.test.mjs\n...\n\`\`\``,
         userPrompt: `Project Goal: ${proj.goal}\nBOSS FOLLOW-UP REQUEST: ${instruction}${existingFilesBlock}\nApply the follow-up cleanly to the existing app. Output full updated contents for every file you modify or add.`,
+        attachments: attachments ?? task.attachments,
         maxTokens: 12288,
         reasoningEffort: this.state.settings.reasoningEffort,
+        onStream: (upd) => {
+          if (!this.isCurrentProjectRun(projectId, myRun)) return;
+          this.updateLiveStream(projectId, agent.id, agent.name, task.title, startedAt, upd);
+        },
         onRetry: (attempt, maxAttempts) => {
           if (!this.isCurrentProjectRun(projectId, myRun)) return;
           this.setAgentVisualForProject(bpState, projectId, agent.id, {
@@ -1636,7 +2050,10 @@ class MobileLocalEngine {
         },
       });
 
-      if (!this.isCurrentProjectRun(projectId, myRun)) return;
+      if (!this.isCurrentProjectRun(projectId, myRun)) {
+        this.clearLiveStream(projectId);
+        return;
+      }
 
       const parsed = parseMultiFileCodeResponse(res.text);
       agent.tokensUsed += res.tokens;
@@ -1644,7 +2061,6 @@ class MobileLocalEngine {
       proj.totalTokens += res.tokens;
       proj.totalCostUsd += res.costUsd;
 
-      // Merge modified/new files with existing untouched workspace files!
       const mergedMap = new Map<string, CodeFile>();
       (ws?.files ?? []).forEach((f) => mergedMap.set(f.path, { ...f }));
       const newDiffs: FileDiffEntry[] = [];
@@ -1678,11 +2094,17 @@ class MobileLocalEngine {
         createdAt: nowIso(),
       });
       task.artifactId = artId;
+
+      // Run QA + Automatic Self-Healing Auto-Fix Loop on updated workspace!
+      await this.runOnDeviceQaAutoFixLoop(bpState, proj, myRun);
+      if (!this.isCurrentProjectRun(projectId, myRun)) {
+        this.clearLiveStream(projectId);
+        return;
+      }
+
+      this.clearLiveStream(projectId);
       task.status = 'completed';
       task.updatedAt = nowIso();
-
-      // Run QA automatically on updated workspace
-      this.runLocalQaChecksOnState(bpState, projectId, agent.name);
 
       const hasPending = bpState.tasks.some((t) => t.projectId === projectId && t.status !== 'completed');
       proj.status = hasPending ? 'active' : 'completed';
@@ -1697,6 +2119,7 @@ class MobileLocalEngine {
       this.pushActivityTo(bpState, agent.id, agent.name, 'info', `[${proj.title}] Completed ${task.title}`);
       this.persistAndEmit();
     } catch (err) {
+      this.clearLiveStream(projectId);
       if (!this.isCurrentProjectRun(projectId, myRun)) return;
       const msg = err instanceof Error ? err.message : 'Follow-up AI error';
       const isKeyErr = /no api key|api_key|invalid.*key|unauthorized|401|403/i.test(msg);
@@ -1718,6 +2141,7 @@ class MobileLocalEngine {
     if (!located) return this.getSnapshot();
     const { bpState } = located;
     this.nextProjectRunToken(projectId);
+    this.clearLiveStream(projectId);
     const proj = bpState.projects.find((p) => p.id === projectId);
     if (proj && proj.status === 'active') {
       proj.status = 'paused_approval';
@@ -1786,11 +2210,17 @@ class MobileLocalEngine {
     for (let i = startIndex; i < projectTasks.length; i++) {
       if (!this.isCurrentProjectRun(projectId, myRun)) return;
       const task = projectTasks[i];
-      const stageDef = bp.stages[i];
+      const fallbackStage = bp.stages[i] ?? bp.stages[bp.stages.length - 1];
+      const stageDef: BlueprintDef['stages'][number] = {
+        title: task.title,
+        description: task.description,
+        roleIdx: fallbackStage?.roleIdx ?? 0,
+        kind: task.stageKind ?? fallbackStage?.kind ?? 'doc',
+        gate: proj.buildMode === 'fast' ? undefined : task.stageGate ?? fallbackStage?.gate,
+      };
       const agent = bpState.agents.find((a) => a.id === task.assigneeId) ?? bpState.agents[0];
-      if (!agent || !stageDef) continue;
+      if (!agent) continue;
 
-      // Budget cap check (0 = Unlimited)
       if (this.state.settings.budgetCapUsd > 0 && proj.totalCostUsd >= this.state.settings.budgetCapUsd) {
         proj.status = 'paused_budget';
         this.setAgentVisualForProject(bpState, projectId, agent.id, {
@@ -1808,7 +2238,6 @@ class MobileLocalEngine {
         return;
       }
 
-      // Walk to desk & start stage
       task.status = 'in_progress';
       task.updatedAt = nowIso();
       this.setAgentVisualForProject(bpState, projectId, agent.id, {
@@ -1823,16 +2252,41 @@ class MobileLocalEngine {
       this.pushActivityTo(bpState, agent.id, agent.name, 'info', `[${proj.title}] Started ${stageDef.title}`);
       this.persistAndEmit();
 
-      await new Promise((r) => setTimeout(r, 500));
+      await new Promise((r) => setTimeout(r, 350));
       if (!this.isCurrentProjectRun(projectId, myRun)) return;
       this.setAgentVisualForProject(bpState, projectId, agent.id, { progress: 55 });
       this.persistAndEmit();
 
-      // Generate stage output strictly via Live AI Provider
+      // If QA stage, run autonomous QA + Auto-Fix BEFORE producing final QA sign-off report!
+      if (stageDef.kind === 'qa') {
+        await this.runOnDeviceQaAutoFixLoop(bpState, proj, myRun);
+        if (!this.isCurrentProjectRun(projectId, myRun)) {
+          this.clearLiveStream(projectId);
+          return;
+        }
+      }
+
+      const startedAt = Date.now();
+      this.updateLiveStream(projectId, agent.id, agent.name, stageDef.title, startedAt, {
+        phase: 'thinking',
+        thoughtText: '',
+        outputText: '',
+      });
+
       let output;
       try {
-        output = await this.produceStageArtifact(bpState, proj, task, agent, stageDef, revisionNote);
+        output = await this.produceStageArtifact(
+          bpState,
+          proj,
+          task,
+          agent,
+          stageDef,
+          myRun,
+          startedAt,
+          revisionNote
+        );
       } catch (err) {
+        this.clearLiveStream(projectId);
         if (!this.isCurrentProjectRun(projectId, myRun)) return;
         const msg = err instanceof Error ? err.message : 'AI provider request failed';
         const isKeyErr = /no api key|api_key|invalid.*key|unauthorized|401|403/i.test(msg);
@@ -1849,6 +2303,7 @@ class MobileLocalEngine {
         this.persistAndEmit();
         return;
       }
+      this.clearLiveStream(projectId);
       if (!this.isCurrentProjectRun(projectId, myRun)) return;
 
       agent.tokensUsed += output.tokens;
@@ -1887,11 +2342,6 @@ class MobileLocalEngine {
         }
       }
 
-      if (stageDef.kind === 'qa') {
-        this.runLocalQaChecksOnState(bpState, projectId, agent.name);
-      }
-
-      // Check Boss Approval Gates
       const needsPlanGate = stageDef.gate === 'plan_gate' && this.state.settings.requirePlanApproval;
       const needsFinalGate = stageDef.gate === 'deliverable_gate' && this.state.settings.requireFinalApproval;
 
@@ -1931,7 +2381,6 @@ class MobileLocalEngine {
         return;
       }
 
-      // Handoff to next teammate
       task.status = 'completed';
       task.updatedAt = nowIso();
       const nextTask = projectTasks[i + 1];
@@ -1951,7 +2400,7 @@ class MobileLocalEngine {
           `[${proj.title}] Handed off ${stageDef.title} to ${nextAg?.name ?? 'next stage'}`
         );
         this.persistAndEmit();
-        await new Promise((r) => setTimeout(r, 700));
+        await new Promise((r) => setTimeout(r, 500));
         if (!this.isCurrentProjectRun(projectId, myRun)) return;
       }
 
@@ -1966,7 +2415,6 @@ class MobileLocalEngine {
       revisionNote = undefined;
     }
 
-    // All stages done!
     proj.status = 'completed';
     bpState.agents.forEach((a) => {
       this.setAgentVisualForProject(bpState, projectId, a.id, {
@@ -1985,9 +2433,11 @@ class MobileLocalEngine {
   private async produceStageArtifact(
     bpState: CompanyStateSnapshot,
     proj: ProjectRecord,
-    _task: ProjectTask,
+    task: ProjectTask,
     agent: AgentProfile,
     stage: BlueprintDef['stages'][number],
+    myRun: number,
+    startedAt: number,
     revisionNote?: string
   ): Promise<{ markdown: string; files?: CodeFile[]; previewHtml: string | null; tokens: number; costUsd: number }> {
     const prov = (agent.providerOverride || this.state.settings.aiProvider) as AiProviderId;
@@ -2010,6 +2460,7 @@ class MobileLocalEngine {
       .map((a) => `### ${a.title}\n${a.content.slice(0, 700)}`)
       .join('\n\n');
     const priorContext = priorDocs ? `\n\nPREVIOUS TEAM HANDOFFS:\n${priorDocs}` : '';
+    const stageAttachments = task.attachments ?? proj.attachments;
 
     if (stage.kind === 'code') {
       const res = await callDirectAiWithFallback({
@@ -2020,8 +2471,13 @@ class MobileLocalEngine {
         fallbackModel: this.state.settings.fastModel,
         systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}\nOutput complete working multi-file code using fenced blocks with file:<path> headers:\n\`\`\`file:index.html\n...\n\`\`\`\n\`\`\`file:styles.css\n...\n\`\`\`\n\`\`\`file:core.mjs\n...\n\`\`\`\n\`\`\`file:app.js\n...\n\`\`\`\n\`\`\`file:tests/app.test.mjs\n...\n\`\`\``,
         userPrompt: `Project Goal: ${proj.goal}\nStage: ${stage.title}${priorContext}${revisionNote ? `\nBoss Revision Feedback: ${revisionNote}` : ''}\nBuild a complete, working, mobile-first interactive web app where index.html links styles.css and app.js, core.mjs exports pure testable functions, and tests/app.test.mjs verifies core.mjs with simple if/throw assertions (no external imports other than ../core.mjs).`,
+        attachments: stageAttachments,
         maxTokens: 12288,
         reasoningEffort: this.state.settings.reasoningEffort,
+        onStream: (upd) => {
+          if (!this.isCurrentProjectRun(proj.id, myRun)) return;
+          this.updateLiveStream(proj.id, agent.id, agent.name, stage.title, startedAt, upd);
+        },
         onRetry: (attempt, maxAttempts) => {
           this.setAgentVisualForProject(bpState, proj.id, agent.id, {
             speech: `Network blip — retrying (${attempt}/${maxAttempts})...`,
@@ -2041,9 +2497,12 @@ class MobileLocalEngine {
     }
 
     const ws = bpState.workspaces[proj.id];
+    const qaSummary = ws?.lastTestRun
+      ? `\nQA Run Status: ${ws.lastTestRun.passed ? 'PASSED' : 'FAILED'} (${ws.lastTestRun.passedChecks}/${ws.lastTestRun.totalChecks} checks)`
+      : '';
     const qaContext =
       stage.kind === 'qa' && ws?.files.length
-        ? `\nWorkspace Files:\n${ws.files.map((f) => `- ${f.path} (${f.content.length} chars)`).join('\n')}`
+        ? `${qaSummary}\nWorkspace Files:\n${ws.files.map((f) => `- ${f.path} (${f.content.length} chars)`).join('\n')}`
         : '';
 
     const res = await callDirectAiWithFallback({
@@ -2054,8 +2513,13 @@ class MobileLocalEngine {
       fallbackModel: this.state.settings.fastModel,
       systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}`,
       userPrompt: `Project Goal: ${proj.goal}\nStage: ${stage.title} — ${stage.description}${priorContext}${qaContext}${revisionNote ? `\nBoss Revision Request: ${revisionNote}` : ''}\nProduce a crisp, structured markdown deliverable (max ~350 words).`,
+      attachments: stage.kind === 'plan' ? stageAttachments : undefined,
       maxTokens: 6144,
       reasoningEffort: this.state.settings.reasoningEffort,
+      onStream: (upd) => {
+        if (!this.isCurrentProjectRun(proj.id, myRun)) return;
+        this.updateLiveStream(proj.id, agent.id, agent.name, stage.title, startedAt, upd);
+      },
       onRetry: (attempt, maxAttempts) => {
         this.setAgentVisualForProject(bpState, proj.id, agent.id, {
           speech: `Network blip — retrying (${attempt}/${maxAttempts})...`,
@@ -2072,12 +2536,42 @@ class MobileLocalEngine {
     const errors: string[] = [];
     let checks = 0;
 
+    // 1. Validate index.html & local asset links (<script src>, <link href>)
+    const indexFile = ws.files.find((f) => f.path === 'index.html');
+    checks++;
+    if (!indexFile) {
+      errors.push('Missing index.html entry point.');
+    } else {
+      const refRegex = /(?:src|href)=["'](\.?\/?[^"':#?]+?\.(?:css|js|mjs))["']/gi;
+      let m: RegExpExecArray | null;
+      while ((m = refRegex.exec(indexFile.content)) !== null) {
+        const refPath = m[1].replace(/^\.\//, '');
+        if (!refPath.startsWith('http') && !ws.files.some((f) => f.path === refPath)) {
+          errors.push(`Broken local reference in index.html: "${refPath}" not found in workspace.`);
+        }
+      }
+      // Checkapp.js local imports too
+      for (const f of ws.files) {
+        if (f.path.endsWith('.js') || f.path.endsWith('.mjs')) {
+          const impRegex = /from\s+['"](\.\.?\/[^'"]+)['"]/g;
+          let im: RegExpExecArray | null;
+          while ((im = impRegex.exec(f.content)) !== null) {
+            const rawTarget = im[1].replace(/^\.\//, '').replace(/^\.\.\//, '');
+            if (!ws.files.some((wf) => wf.path === rawTarget || wf.path.endsWith(`/${rawTarget}`))) {
+              errors.push(`${f.path} imports "${im[1]}" which does not exist in workspace.`);
+            }
+          }
+        }
+      }
+    }
+
     const stripEsm = (src: string) =>
       src
         .replace(/^\s*import[\s\S]*?from\s+['"][^'"]+['"];?/gm, '')
         .replace(/^\s*import\s+['"][^'"]+['"];?/gm, '')
         .replace(/\bexport\s+(default\s+)?/g, '');
 
+    // 2. Syntax check all JS/MJS files
     for (const f of ws.files) {
       if (f.path.endsWith('.js') || f.path.endsWith('.mjs')) {
         checks++;
@@ -2090,9 +2584,10 @@ class MobileLocalEngine {
       }
     }
 
-    const coreFile = ws.files.find((f) => f.path === 'core.mjs');
-    const testFile = ws.files.find((f) => f.path.includes('test'));
-    if (coreFile && testFile) {
+    // 3. Unit tests
+    const coreFile = ws.files.find((f) => f.path === 'core.mjs' || f.path === 'core.js');
+    const testFiles = ws.files.filter((f) => f.path.includes('test') && (f.path.endsWith('.js') || f.path.endsWith('.mjs')));
+    for (const testFile of testFiles) {
       checks++;
       try {
         const shim = `
@@ -2108,9 +2603,9 @@ class MobileLocalEngine {
           const describe = (_name, fn) => fn();
         `;
         // eslint-disable-next-line no-new-func
-        new Function(`${shim}\n${stripEsm(coreFile.content)}\n${stripEsm(testFile.content)}`)();
+        new Function(`${shim}\n${coreFile ? stripEsm(coreFile.content) : ''}\n${stripEsm(testFile.content)}`)();
       } catch (err) {
-        errors.push(`Unit test failed: ${err instanceof Error ? err.message : 'Assertion error'}`);
+        errors.push(`${testFile.path}: ${err instanceof Error ? err.message : 'Assertion error'}`);
       }
     }
 
@@ -2128,14 +2623,148 @@ class MobileLocalEngine {
       id: uid('term'),
       projectId,
       agentName,
-      command: 'tac-qa --syntax --unit',
+      command: 'tac-qa --links --syntax --unit',
       output: passed
-        ? `✓ ${totalChecks}/${totalChecks} workspace syntax & unit checks passed!`
+        ? `✓ ${totalChecks}/${totalChecks} workspace link, syntax & unit checks passed!`
         : `✗ QA found ${errors.length} issue(s):\n${errors.join('\n')}`,
       status: passed ? 'pass' : 'fail',
-      durationMs: 42,
+      durationMs: 38,
       timestamp: nowIso(),
     });
+  }
+
+  private async runOnDeviceQaAutoFixLoop(
+    bpState: CompanyStateSnapshot,
+    proj: ProjectRecord,
+    myRun: number
+  ): Promise<void> {
+    const ws = bpState.workspaces[proj.id];
+    if (!ws || ws.files.length === 0) return;
+
+    const qaAgent =
+      bpState.agents.find((a) => a.id === 'tess' || /qa/i.test(a.role)) ??
+      bpState.agents[bpState.agents.length - 1];
+    const devAgent =
+      bpState.agents.find((a) => a.id === 'dev' || a.modelTier === 'pro') ?? bpState.agents[0];
+
+    const maxAttempts = Math.max(1, Math.min(4, this.state.settings.maxLoopTurns || 2));
+
+    for (let attempt = 0; attempt <= maxAttempts; attempt++) {
+      if (!this.isCurrentProjectRun(proj.id, myRun)) return;
+      this.runLocalQaChecksOnState(bpState, proj.id, qaAgent?.name ?? 'Tess');
+      this.persistAndEmit();
+
+      if (ws.lastTestRun?.passed) {
+        if (attempt > 0 && qaAgent) {
+          this.pushActivityTo(
+            bpState,
+            qaAgent.id,
+            qaAgent.name,
+            'info',
+            `[${proj.title}] QA passed after ${attempt} auto-fix cycle(s)!`
+          );
+          this.persistAndEmit();
+        }
+        return;
+      }
+
+      if (attempt >= maxAttempts || !devAgent) return;
+      if (this.state.settings.budgetCapUsd > 0 && proj.totalCostUsd >= this.state.settings.budgetCapUsd) {
+        return;
+      }
+
+      const prov = (devAgent.providerOverride || this.state.settings.aiProvider) as AiProviderId;
+      const spec = AI_PROVIDERS[prov];
+      const key = (this.secrets.aiKeys[prov] || '').trim();
+      if (spec.needsApiKey && !key) return;
+
+      const model =
+        devAgent.modelOverride ||
+        (devAgent.modelTier === 'pro' ? this.state.settings.proModel : this.state.settings.fastModel);
+      const errorsTxt = (ws.lastTestRun?.errors ?? []).map((e, idx) => `${idx + 1}. ${e}`).join('\n');
+      const filesDump = ws.files.map((f) => `\`\`\`file:${f.path}\n${f.content}\n\`\`\``).join('\n\n');
+
+      if (qaAgent) {
+        this.setAgentVisualForProject(bpState, proj.id, qaAgent.id, {
+          status: 'handoff',
+          targetZone: devAgent.deskZone,
+          carryingItem: 'Bug Report',
+          speech: `Found ${ws.lastTestRun?.failedChecks ?? 1} bug(s) — auto-fixing!`,
+        });
+      }
+      this.setAgentVisualForProject(bpState, proj.id, devAgent.id, {
+        status: 'working',
+        targetZone: devAgent.deskZone,
+        currentZone: devAgent.deskZone,
+        progress: 60,
+        speech: `Auto-fixing QA issue #${attempt + 1}...`,
+      });
+      this.pushActivityTo(
+        bpState,
+        devAgent.id,
+        devAgent.name,
+        'handoff',
+        `[${proj.title}] Auto-Fix #${attempt + 1}: repairing ${ws.lastTestRun?.failedChecks ?? 1} QA issue(s)`
+      );
+      this.persistAndEmit();
+
+      const startedAt = Date.now();
+      this.updateLiveStream(proj.id, devAgent.id, devAgent.name, `QA Auto-Fix #${attempt + 1}`, startedAt, {
+        phase: 'thinking',
+        thoughtText: '',
+        outputText: '',
+      });
+
+      try {
+        const fixRes = await callDirectAiWithFallback({
+          provider: prov,
+          apiKey: key,
+          customBaseUrl: this.state.settings.customBaseUrl,
+          model,
+          fallbackModel: this.state.settings.fastModel,
+          systemPrompt: `${devAgent.systemPrompt}\nFix every QA error and output complete corrected files using \`\`\`file:<path>\`\`\` blocks.`,
+          userPrompt: `Project Goal: ${proj.goal}\n\nQA ERRORS TO FIX:\n${errorsTxt}\n\nCURRENT WORKSPACE FILES:\n${filesDump}\n\nOutput the full corrected content for every file that needs fixing or creation.`,
+          maxTokens: 12288,
+          reasoningEffort: this.state.settings.reasoningEffort,
+          onStream: (upd) => {
+            if (!this.isCurrentProjectRun(proj.id, myRun)) return;
+            this.updateLiveStream(proj.id, devAgent.id, devAgent.name, `QA Auto-Fix #${attempt + 1}`, startedAt, upd);
+          },
+        });
+        if (!this.isCurrentProjectRun(proj.id, myRun)) return;
+        const patched = parseMultiFileCodeResponse(fixRes.text);
+        devAgent.tokensUsed += fixRes.tokens;
+        devAgent.estimatedCostUsd += fixRes.costUsd;
+        proj.totalTokens += fixRes.tokens;
+        proj.totalCostUsd += fixRes.costUsd;
+
+        const merged = new Map<string, CodeFile>();
+        ws.files.forEach((f) => merged.set(f.path, { ...f }));
+        const fixDiffs: FileDiffEntry[] = [];
+        patched.files.forEach((f) => {
+          const prev = merged.get(f.path)?.content ?? null;
+          fixDiffs.push(computeDiff(f.path, prev, f.content, `${devAgent.name} (Auto-Fix)`));
+          merged.set(f.path, f);
+        });
+        ws.files = Array.from(merged.values());
+        ws.previewHtml = buildPreviewHtml(ws.files);
+        ws.diffs = [...fixDiffs, ...ws.diffs].slice(0, 40);
+
+        const latestCodeArt = bpState.artifacts.find(
+          (a) => a.projectId === proj.id && a.type === 'code-bundle'
+        );
+        if (latestCodeArt) {
+          latestCodeArt.files = ws.files;
+          latestCodeArt.previewHtml = ws.previewHtml ?? undefined;
+          latestCodeArt.version += 1;
+        }
+      } catch {
+        this.clearLiveStream(proj.id);
+        return;
+      } finally {
+        this.clearLiveStream(proj.id);
+      }
+    }
   }
 
   saveWorkspaceFile(projectId: string, filePath: string, content: string): CompanyStateSnapshot {
@@ -2235,7 +2864,8 @@ class MobileLocalEngine {
 
   async chatWithAgent(
     agentId: string,
-    message: string
+    message: string,
+    attachments?: ImageAttachment[]
   ): Promise<{ reply: string; state: CompanyStateSnapshot }> {
     const ag = this.state.agents.find((a) => a.id === agentId);
     if (!ag) throw new Error('Agent not found');
@@ -2250,6 +2880,7 @@ class MobileLocalEngine {
     const model =
       ag.modelOverride ||
       (ag.modelTier === 'pro' ? this.state.settings.proModel : this.state.settings.fastModel);
+    const cleanMsg = message.trim() || (attachments?.length ? 'Please inspect the attached image(s).' : '');
 
     const res = await callDirectAiWithFallback({
       provider: prov,
@@ -2258,7 +2889,8 @@ class MobileLocalEngine {
       model,
       fallbackModel: this.state.settings.fastModel,
       systemPrompt: `${ag.systemPrompt} Reply concisely as ${ag.name} (${ag.role}) speaking directly to your CEO.`,
-      userPrompt: message,
+      userPrompt: cleanMsg,
+      attachments,
       maxTokens: 2048,
       reasoningEffort: this.state.settings.reasoningEffort,
     });
@@ -2267,7 +2899,7 @@ class MobileLocalEngine {
     ag.estimatedCostUsd += res.costUsd;
 
     ag.speech = reply.slice(0, 36);
-    this.pushActivity(ag.id, ag.name, 'chat', `1-on-1: "${message.slice(0, 60)}"`);
+    this.pushActivity(ag.id, ag.name, 'chat', `1-on-1: "${cleanMsg.slice(0, 60)}"`);
     this.persistAndEmit();
     return { reply, state: this.getSnapshot() };
   }

@@ -5,10 +5,13 @@ import type {
   AgentProfile,
   AgentUpdateInput,
   AiProviderId,
+  ArtifactType,
   BlueprintId,
   BossApproval,
+  BuildMode,
   CompanyStateSnapshot,
   ExecutionTargetUpdate,
+  ImageAttachment,
   IntegrationProvider,
   IntegrationUpdateInput,
   PlaybookRule,
@@ -615,8 +618,12 @@ export class CompanyEngine {
     return this.getSnapshot();
   }
 
-  async followUpProject(projectId: string, instruction: string): Promise<CompanyStateSnapshot> {
-    const clean = instruction.trim();
+  async followUpProject(
+    projectId: string,
+    instruction: string,
+    attachments?: ImageAttachment[]
+  ): Promise<CompanyStateSnapshot> {
+    const clean = instruction.trim() || (attachments?.length ? 'Apply the attached visual reference / fix.' : '');
     if (!clean) throw new Error('Please enter a follow-up instruction.');
     const project = this.state.projects.find((p) => p.id === projectId);
     if (!project) throw new Error('Project not found.');
@@ -646,6 +653,8 @@ export class CompanyEngine {
       revisionCount: 0,
       maxRevisions: this.state.settings.maxLoopTurns,
       artifactId: null,
+      stageKind: 'code',
+      attachments,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -662,15 +671,25 @@ export class CompanyEngine {
     this.pushActivity(builder.id, builder.name, 'info', `[${project.title}] Follow-Up #${followUpNum}: "${clean}"`);
     this.broadcast();
 
-    void this.runFollowUpTask(project, task, builder, clean);
+    void this.runFollowUpTask(project, task, builder, clean, attachments);
     return this.getSnapshot();
+  }
+
+  async autoFixRuntimeErrors(projectId: string, errors: string[]): Promise<CompanyStateSnapshot> {
+    const cleanErrors = errors.map((e) => e.trim()).filter(Boolean).slice(0, 8);
+    if (!cleanErrors.length) throw new Error('No runtime errors reported.');
+    const prompt = `Fix these runtime preview errors immediately and preserve all existing features:\n${cleanErrors
+      .map((e, idx) => `${idx + 1}. ${e}`)
+      .join('\n')}`;
+    return this.followUpProject(projectId, prompt);
   }
 
   private async runFollowUpTask(
     project: ProjectRecord,
     task: ProjectTask,
     agent: AgentProfile,
-    instruction: string
+    instruction: string,
+    attachments?: ImageAttachment[]
   ): Promise<void> {
     try {
       const ws = this.ensureWorkspaceState(project.id);
@@ -689,6 +708,7 @@ export class CompanyEngine {
         playbook: this.state.playbook,
         bossRevisionNote: instruction,
         existingFiles: ws.files.length ? ws.files : undefined,
+        attachments: attachments ?? task.attachments,
         artifactType: 'code-bundle',
         provider: agentAi.provider,
         apiKey: agentAi.apiKey,
@@ -738,10 +758,17 @@ export class CompanyEngine {
       task.status = 'completed';
       task.updatedAt = new Date().toISOString();
 
-      // Run QA automatically after direct iteration
+      // Run QA + Autonomous QA Fix Loop automatically after direct iteration
       if (ws.files.length) {
         try {
-          await this.runWorkspaceTests(project.id);
+          const qaAgent =
+            this.state.agents.find((a) => a.id === 'agent-qa' || a.id === 'tess') ??
+            this.state.agents[this.state.agents.length - 1];
+          if (qaAgent) {
+            await this.runAutonomousQaFixLoop(project, task, qaAgent);
+          } else {
+            await this.runWorkspaceTests(project.id);
+          }
         } catch {
           // non-blocking QA log
         }
@@ -893,8 +920,12 @@ export class CompanyEngine {
     return this.getSnapshot();
   }
 
-  async startProject(goal: string, customTitle?: string): Promise<ProjectRecord> {
-    const cleanGoal = goal.trim();
+  async startProject(
+    goal: string,
+    customTitle?: string,
+    options?: { buildMode?: BuildMode; attachments?: ImageAttachment[] }
+  ): Promise<ProjectRecord> {
+    const cleanGoal = goal.trim() || (options?.attachments?.length ? 'Build app from attached reference image(s).' : '');
     if (!cleanGoal) throw new Error('Please enter a project goal.');
 
     const activeSpec = AI_PROVIDERS[this.state.settings.aiProvider];
@@ -907,6 +938,7 @@ export class CompanyEngine {
     const bp = COMPANY_BLUEPRINTS[this.state.company.blueprintId];
     const projectId = uid('proj');
     const title = (customTitle?.trim() || cleanGoal).slice(0, 60);
+    const buildMode: BuildMode = options?.buildMode === 'fast' ? 'fast' : 'full';
 
     const project: ProjectRecord = {
       id: projectId,
@@ -914,6 +946,8 @@ export class CompanyEngine {
       title,
       goal: cleanGoal,
       status: 'active',
+      buildMode,
+      attachments: options?.attachments,
       totalTokens: 0,
       totalCostUsd: 0,
       createdAt: new Date().toISOString(),
@@ -923,17 +957,17 @@ export class CompanyEngine {
     this.state.activeProjectId = projectId;
     this.state.standupActive = false;
 
-    if (this.state.company.blueprintId === 'software-dev') {
+    if (this.state.company.blueprintId === 'software-dev' || buildMode === 'fast') {
       this.ensureWorkspaceState(projectId);
     }
 
-    const stages = bp.stages.length
+    const fullStages = bp.stages.length
       ? bp.stages
       : this.state.agents.map((a, idx) => ({
           title: `${a.role} Deliverable`,
           description: `Execute ${a.role} contribution for the goal.`,
           assigneeRoleIndex: idx,
-          artifactType: 'markdown' as const,
+          artifactType: 'markdown' as ArtifactType,
           requiresApprovalAfter:
             idx === 0
               ? ('plan_gate' as const)
@@ -942,7 +976,26 @@ export class CompanyEngine {
                 : undefined,
         }));
 
-    const newTasks: ProjectTask[] = stages.map((stage, idx) => {
+    const selectedStages =
+      buildMode === 'fast'
+        ? (() => {
+            const codeStage = fullStages.find((s) => s.artifactType === 'code-bundle');
+            const qaStage = fullStages.find((s) => s.artifactType === 'qa-report');
+            if (codeStage && qaStage) {
+              return [
+                { ...codeStage, requiresApprovalAfter: undefined },
+                { ...qaStage, requiresApprovalAfter: undefined },
+              ];
+            }
+            const last = fullStages[fullStages.length - 1];
+            return last ? [{ ...last, requiresApprovalAfter: undefined }] : fullStages;
+          })()
+        : fullStages;
+
+    const mapKind = (art: ArtifactType): ProjectTask['stageKind'] =>
+      art === 'code-bundle' ? 'code' : art === 'qa-report' ? 'qa' : art === 'plan' ? 'plan' : 'doc';
+
+    const newTasks: ProjectTask[] = selectedStages.map((stage, idx) => {
       const assignee =
         this.state.agents[stage.assigneeRoleIndex] ??
         this.state.agents[idx % this.state.agents.length];
@@ -957,6 +1010,9 @@ export class CompanyEngine {
         revisionCount: 0,
         maxRevisions: this.state.settings.maxLoopTurns,
         artifactId: null,
+        stageKind: mapKind(stage.artifactType),
+        stageGate: stage.requiresApprovalAfter,
+        attachments: idx === 0 ? options?.attachments : undefined,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
@@ -967,7 +1023,7 @@ export class CompanyEngine {
       null,
       'Boss',
       'info',
-      `Launched new project: "${title}" (${newTasks.length} stages)`
+      `Launched ${buildMode === 'fast' ? 'Fast Build' : 'new'} project: "${title}" (${newTasks.length} stages)`
     );
     this.broadcast();
 
@@ -1063,7 +1119,22 @@ export class CompanyEngine {
         this.broadcast();
 
         const stageSeed = bp.stages[task.stageIndex];
-        const artifactType = stageSeed?.artifactType ?? 'markdown';
+        const artifactType: ArtifactType =
+          task.stageKind === 'code'
+            ? 'code-bundle'
+            : task.stageKind === 'qa'
+              ? 'qa-report'
+              : task.stageKind === 'plan'
+                ? 'plan'
+                : task.stageKind === 'doc'
+                  ? 'markdown'
+                  : stageSeed?.artifactType ?? 'markdown';
+        const effectiveGate =
+          project.buildMode === 'fast'
+            ? undefined
+            : task.stageGate !== undefined
+              ? task.stageGate
+              : stageSeed?.requiresApprovalAfter;
         const agentAi = this.resolveAgentAi(agent);
 
         // SPECIAL REAL QA VERIFICATION + AUTONOMOUS DEV AUTO-FIX LOOP
@@ -1100,6 +1171,7 @@ export class CompanyEngine {
             playbook: this.state.playbook,
             bossRevisionNote: i === startIdx ? bossRevisionNote : undefined,
             existingFiles: existingWsFiles,
+            attachments: task.attachments ?? project.attachments,
             artifactType,
             provider: agentAi.provider,
             apiKey: agentAi.apiKey,
@@ -1185,10 +1257,10 @@ export class CompanyEngine {
 
         // Check Boss Approval Gates
         const needsPlanGate =
-          stageSeed?.requiresApprovalAfter === 'plan_gate' &&
+          effectiveGate === 'plan_gate' &&
           this.state.settings.requirePlanApproval;
         const needsFinalGate =
-          stageSeed?.requiresApprovalAfter === 'deliverable_gate' &&
+          effectiveGate === 'deliverable_gate' &&
           this.state.settings.requireFinalApproval;
 
         if (needsPlanGate || needsFinalGate) {
@@ -1630,7 +1702,11 @@ export class CompanyEngine {
     return this.getSnapshot();
   }
 
-  async chatWithAgent(agentId: string, message: string): Promise<{ reply: string }> {
+  async chatWithAgent(
+    agentId: string,
+    message: string,
+    attachments?: ImageAttachment[]
+  ): Promise<{ reply: string }> {
     const agent = this.state.agents.find((a) => a.id === agentId);
     if (!agent) throw new Error('Agent not found.');
 
@@ -1645,6 +1721,7 @@ export class CompanyEngine {
     const result = await this.runner.chatWithAgent({
       agent,
       message,
+      attachments,
       playbook: this.state.playbook,
       projectContext: activeProj ? `${activeProj.title}: ${activeProj.goal}` : '',
       provider: agentAi.provider,

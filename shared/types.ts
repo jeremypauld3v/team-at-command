@@ -82,6 +82,31 @@ export type TaskStatus =
   | 'needs_boss_input'
   | 'completed';
 
+export type BuildMode = 'full' | 'fast';
+
+export interface ImageAttachment {
+  id: string;
+  name: string;
+  mimeType: 'image/jpeg' | 'image/webp' | 'image/png';
+  dataUrl: string;
+  width: number;
+  height: number;
+}
+
+export interface LiveStreamStatus {
+  projectId: string;
+  agentId: string;
+  agentName: string;
+  taskTitle: string;
+  phase: 'thinking' | 'writing';
+  thoughtText: string;
+  outputText: string;
+  thoughtChars: number;
+  outputChars: number;
+  startedAt: number;
+  updatedAt: number;
+}
+
 export interface ProjectTask {
   id: string;
   projectId: string;
@@ -93,6 +118,9 @@ export interface ProjectTask {
   revisionCount: number;
   maxRevisions: number;
   artifactId: string | null;
+  stageKind?: 'plan' | 'doc' | 'code' | 'qa';
+  stageGate?: 'plan_gate' | 'deliverable_gate';
+  attachments?: ImageAttachment[];
   createdAt: string;
   updatedAt: string;
 }
@@ -158,6 +186,8 @@ export interface ProjectRecord {
   title: string;
   goal: string;
   status: 'active' | 'paused_budget' | 'paused_approval' | 'completed';
+  buildMode?: BuildMode;
+  attachments?: ImageAttachment[];
   totalTokens: number;
   totalCostUsd: number;
   createdAt: string;

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Briefcase,
@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Code2,
   FolderKanban,
+  ImagePlus,
   Inbox,
   Kanban,
   KeyRound,
@@ -17,10 +18,17 @@ import {
   Rocket,
   RotateCcw,
   Sparkles,
-  Square,
   Users,
+  X,
+  Zap,
 } from 'lucide-react';
-import type { BlueprintId, CompanyStateSnapshot } from '../../shared/types';
+import type {
+  BlueprintId,
+  BuildMode,
+  CompanyStateSnapshot,
+  ImageAttachment,
+  LiveStreamStatus,
+} from '../../shared/types';
 import { AI_PROVIDERS } from '../../shared/aiProviders';
 import {
   detectRuntimeMode,
@@ -28,23 +36,41 @@ import {
   getWebSocketUrl,
   pingServerUrl,
   setSavedServerUrl,
+  subscribeLiveStreams,
   subscribeStandaloneState,
   tacApi,
   type RuntimeConnectionMode,
 } from './api';
+import { compressImageFiles, MAX_ATTACHMENTS } from './imageUtils';
 import { OfficeCanvas } from './engine/OfficeCanvas';
 import { WorkPanel, type PanelTab } from './components/WorkPanel';
 import { AgentInspector } from './components/AgentInspector';
-import { HireAgentModal, ProjectsModal, SettingsModal, StandupModal } from './components/Modals';
+import { LiveStreamBanner } from './components/LiveStreamBanner';
+
+const LazyHireAgentModal = React.lazy(() =>
+  import('./components/Modals').then((m) => ({ default: m.HireAgentModal }))
+);
+const LazyProjectsModal = React.lazy(() =>
+  import('./components/Modals').then((m) => ({ default: m.ProjectsModal }))
+);
+const LazySettingsModal = React.lazy(() =>
+  import('./components/Modals').then((m) => ({ default: m.SettingsModal }))
+);
+const LazyStandupModal = React.lazy(() =>
+  import('./components/Modals').then((m) => ({ default: m.StandupModal }))
+);
 
 export function App() {
   const [state, setState] = useState<CompanyStateSnapshot | null>(null);
+  const [liveStreams, setLiveStreams] = useState<Record<string, LiveStreamStatus>>({});
   const [connected, setConnected] = useState(false);
   const [runtimeMode, setRuntimeMode] = useState<RuntimeConnectionMode>('standalone');
   const [serverUrl, setServerUrl] = useState<string>(() => getSavedServerUrl());
   const [connTick, setConnTick] = useState(0);
   const [goalInput, setGoalInput] = useState('');
   const [commandMode, setCommandMode] = useState<'followup' | 'new'>('new');
+  const [buildMode, setBuildMode] = useState<BuildMode>('full');
+  const [cmdAttachments, setCmdAttachments] = useState<ImageAttachment[]>([]);
   const [launching, setLaunching] = useState(false);
   const [listening, setListening] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -52,6 +78,7 @@ export function App() {
   const [panelTab, setPanelTab] = useState<PanelTab>('inbox');
   const [mobileView, setMobileView] = useState<'office' | PanelTab>('office');
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const [fullscreenPreview, setFullscreenPreview] = useState(false);
 
   const [showStandup, setShowStandup] = useState(false);
   const [showHire, setShowHire] = useState(false);
@@ -66,11 +93,68 @@ export function App() {
   }>();
 
   const prevProjectIdRef = useRef<string | null>(null);
+  const cmdFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const notify = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3600);
   };
+
+  // Subscribe to throttled in-memory AI token & thinking streams
+  useEffect(() => {
+    return subscribeLiveStreams((streams) => {
+      setLiveStreams(streams);
+    });
+  }, []);
+
+  // Android Hardware Back Button stack handler (Fullscreen Preview -> Modals -> Agent Drawer -> Mobile Tab -> Office root)
+  const backStackRef = useRef<() => boolean>(() => false);
+  backStackRef.current = () => {
+    if (fullscreenPreview) {
+      setFullscreenPreview(false);
+      return true;
+    }
+    if (showSettings) {
+      setShowSettings(false);
+      return true;
+    }
+    if (showProjects) {
+      setShowProjects(false);
+      return true;
+    }
+    if (showStandup) {
+      setShowStandup(false);
+      return true;
+    }
+    if (showHire) {
+      setShowHire(false);
+      return true;
+    }
+    if (selectedAgentId) {
+      setSelectedAgentId(null);
+      return true;
+    }
+    if (mobileView !== 'office') {
+      setMobileView('office');
+      return true;
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    const win = window as unknown as { __tacHandleAndroidBack?: () => boolean };
+    win.__tacHandleAndroidBack = () => backStackRef.current();
+    const onBackEvt = (e: Event) => {
+      if (backStackRef.current()) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('tac-android-back', onBackEvt);
+    return () => {
+      delete win.__tacHandleAndroidBack;
+      window.removeEventListener('tac-android-back', onBackEvt);
+    };
+  }, []);
 
   // Hold Screen Wake Lock while any AI stage is actively running so Android does not drop Wi-Fi mid-generation
   const hasRunningStages = Boolean(state?.tasks?.some((t) => t.status === 'in_progress'));
@@ -276,6 +360,7 @@ export function App() {
   const pendingApprovals = state.approvals.filter((a) => a.status === 'pending').length;
   const selectedAgent = state.agents.find((a) => a.id === selectedAgentId) ?? null;
   const activeAiSpec = AI_PROVIDERS[state.settings.aiProvider || 'gemini'];
+  const activeStream = activeProject ? liveStreams[activeProject.id] ?? null : null;
 
   const completedTasks = state.tasks.filter((t) => t.status === 'completed').length;
   const shippedProjects = state.projects.filter((p) => p.status === 'completed').length;
@@ -298,24 +383,48 @@ export function App() {
           ? 'proj-st-completed'
           : 'proj-st-paused';
 
+  const handlePickCommandImages = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || !files.length) return;
+    try {
+      const compressed = await compressImageFiles(files, cmdAttachments.length);
+      setCmdAttachments((prev) => [...prev, ...compressed].slice(0, MAX_ATTACHMENTS));
+      notify(`Attached ${compressed.length} image(s)`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not attach image');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
   const handleLaunchProject = async (e: React.FormEvent) => {
     e.preventDefault();
     const goal = goalInput.trim();
-    if (!goal || launching) return;
+    if ((!goal && cmdAttachments.length === 0) || launching) return;
+    const atts = cmdAttachments.length ? [...cmdAttachments] : undefined;
     setLaunching(true);
     try {
       if (effectiveMode === 'followup' && activeProject) {
-        const res = await tacApi.followUpProject(activeProject.id, goal);
+        const res = await tacApi.followUpProject(activeProject.id, goal, atts);
         setState(res.state);
         setGoalInput('');
+        setCmdAttachments([]);
         notify(`Follow-up sent to ${activeProject.title}! Updating files & running QA...`);
       } else {
-        const res = await tacApi.startProject(goal);
+        const res = await tacApi.startProject(goal, undefined, {
+          buildMode,
+          attachments: atts,
+        });
         setState(res.state);
         setGoalInput('');
+        setCmdAttachments([]);
         setCommandMode('followup');
         setPanelTab('sprint');
-        notify('Project briefed! Watch your team walk to their desks.');
+        notify(
+          buildMode === 'fast'
+            ? 'Fast Build launched! Dev & QA are shipping directly to Studio.'
+            : 'Project briefed! Watch your team walk to their desks.'
+        );
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not run command';
@@ -603,27 +712,16 @@ export function App() {
             )}
 
             {activeProject && !activeBlockedTask && activeRunningTask && (
-              <div className="stage-running-bar">
-                <span className="stage-running-label">
-                  <span className="proj-status-dot proj-st-running" />
-                  <span>
-                    {activeRunningAgent?.name ?? 'Team'}:{' '}
-                    {activeRunningAgent?.speech || activeRunningTask.title}
-                  </span>
-                </span>
-                <button
-                  type="button"
-                  className="btn-secondary-sm"
-                  style={{ padding: '3px 8px', fontSize: '0.7rem', flexShrink: 0 }}
-                  onClick={() => void handleCancelProject(activeProject.id)}
-                >
-                  <Square size={10} /> Stop
-                </button>
-              </div>
+              <LiveStreamBanner
+                agentName={activeRunningAgent?.name ?? 'Team'}
+                speechOrTitle={activeRunningAgent?.speech || activeRunningTask.title}
+                stream={activeStream}
+                onStop={() => void handleCancelProject(activeProject.id)}
+              />
             )}
 
-            {activeProject && (
-              <div className="command-meta-bar">
+            <div className="command-meta-bar">
+              {activeProject ? (
                 <button
                   type="button"
                   className="active-proj-pill"
@@ -635,35 +733,106 @@ export function App() {
                   <small>({state.projects.length})</small>
                   <ChevronDown size={13} style={{ flexShrink: 0, opacity: 0.75 }} />
                 </button>
+              ) : (
+                <span className="eyebrow" style={{ fontSize: '0.67rem' }}>
+                  NEW PROJECT PIPELINE
+                </span>
+              )}
 
-                <div className="cmd-mode-switch" role="group" aria-label="Command Mode">
-                  <button
-                    type="button"
-                    className={`cmd-mode-btn ${effectiveMode === 'followup' ? 'active' : ''}`}
-                    onClick={() => setCommandMode('followup')}
-                  >
-                    <Sparkles size={11} /> Follow-Up
-                  </button>
-                  <button
-                    type="button"
-                    className={`cmd-mode-btn ${effectiveMode === 'new' ? 'active' : ''}`}
-                    onClick={() => setCommandMode('new')}
-                  >
-                    <Plus size={11} /> New
-                  </button>
-                </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {effectiveMode === 'new' && (
+                  <div className="cmd-mode-switch" role="group" aria-label="Build Speed Mode">
+                    <button
+                      type="button"
+                      className={`cmd-mode-btn ${buildMode === 'full' ? 'active' : ''}`}
+                      onClick={() => setBuildMode('full')}
+                      title="Full 5-stage Studio (PRD, Architecture, UI Spec, Code, QA)"
+                    >
+                      Full
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="fast-build-toggle"
+                      className={`cmd-mode-btn ${buildMode === 'fast' ? 'active' : ''}`}
+                      onClick={() => setBuildMode('fast')}
+                      title="Fast 2-stage Build (Direct Code + QA Auto-Fix)"
+                    >
+                      <Zap size={11} /> Fast
+                    </button>
+                  </div>
+                )}
+
+                {activeProject && (
+                  <div className="cmd-mode-switch" role="group" aria-label="Command Mode">
+                    <button
+                      type="button"
+                      className={`cmd-mode-btn ${effectiveMode === 'followup' ? 'active' : ''}`}
+                      onClick={() => setCommandMode('followup')}
+                    >
+                      <Sparkles size={11} /> Follow-Up
+                    </button>
+                    <button
+                      type="button"
+                      className={`cmd-mode-btn ${effectiveMode === 'new' ? 'active' : ''}`}
+                      onClick={() => setCommandMode('new')}
+                    >
+                      <Plus size={11} /> New
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {cmdAttachments.length > 0 && (
+              <div className="attachment-strip" data-testid="command-attachment-strip">
+                {cmdAttachments.map((att) => (
+                  <div key={att.id} className="attachment-chip">
+                    <img src={att.dataUrl} alt={att.name} />
+                    <span>{att.name.slice(0, 14)}</span>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${att.name}`}
+                      onClick={() =>
+                        setCmdAttachments((prev) => prev.filter((x) => x.id !== att.id))
+                      }
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
 
             <form className="command-form" onSubmit={handleLaunchProject}>
+              <input
+                ref={cmdFileInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                style={{ display: 'none' }}
+                data-testid="command-image-input"
+                onChange={handlePickCommandImages}
+              />
+              <button
+                type="button"
+                className="btn-mic"
+                title="Attach screenshot or mockup image (max 3)"
+                aria-label="Attach screenshot or image"
+                disabled={cmdAttachments.length >= MAX_ATTACHMENTS || launching}
+                onClick={() => cmdFileInputRef.current?.click()}
+              >
+                <ImagePlus size={16} />
+              </button>
               <input
                 id="boss-goal-input"
                 type="text"
                 className="command-input"
                 placeholder={
                   effectiveMode === 'followup' && activeProject
-                    ? `Follow up on "${activeProject.title.slice(0, 24)}"...`
-                    : 'Start a new project command...'
+                    ? `Follow up on "${activeProject.title.slice(0, 22)}"...`
+                    : buildMode === 'fast'
+                      ? 'Fast build command (or attach mockup)...'
+                      : 'Start a new project command...'
                 }
                 value={goalInput}
                 onFocus={() => {
@@ -690,10 +859,12 @@ export function App() {
                 id="launch-project-btn"
                 type="submit"
                 className="btn-launch"
-                disabled={launching || !goalInput.trim()}
+                disabled={launching || (!goalInput.trim() && cmdAttachments.length === 0)}
               >
                 {effectiveMode === 'followup' && activeProject ? (
                   <Sparkles size={16} />
+                ) : buildMode === 'fast' ? (
+                  <Zap size={16} />
                 ) : (
                   <Rocket size={16} />
                 )}
@@ -702,7 +873,9 @@ export function App() {
                     ? 'Sending...'
                     : effectiveMode === 'followup' && activeProject
                       ? 'Follow-Up'
-                      : 'Launch'}
+                      : buildMode === 'fast'
+                        ? 'Fast Build'
+                        : 'Launch'}
                 </span>
               </button>
             </form>
@@ -715,6 +888,7 @@ export function App() {
         >
           <WorkPanel
             state={state}
+            liveStream={activeStream}
             runtimeMode={runtimeMode}
             serverUrl={serverUrl}
             onChangeServerUrl={handleChangeServerUrl}
@@ -723,10 +897,17 @@ export function App() {
               setPanelTab(tab);
               if (mobileView !== 'office') setMobileView(tab);
             }}
+            fullscreenPreview={fullscreenPreview}
+            onChangeFullscreenPreview={setFullscreenPreview}
             onSelectProject={handleSelectProject}
             onOpenProjects={() => setShowProjects(true)}
             onRetryProject={handleRetryProject}
             onCancelProject={handleCancelProject}
+            onAutoFixPreviewErrors={async (projectId, errors) => {
+              const res = await tacApi.autoFixRuntimeErrors(projectId, errors);
+              setState(res.state);
+              notify('Sent runtime preview errors to Dev for automatic repair!');
+            }}
             onResolveApproval={async (id, decision, note) => {
               const snap = await tacApi.resolveApproval(id, decision, note);
               setState(snap);
@@ -872,9 +1053,9 @@ export function App() {
           agent={selectedAgent}
           companyProvider={state.settings.aiProvider || 'gemini'}
           onClose={() => setSelectedAgentId(null)}
-          onSendChat={async (agentId, msg) => {
+          onSendChat={async (agentId, msg, attachments) => {
             try {
-              const res = await tacApi.chatWithAgent(agentId, msg);
+              const res = await tacApi.chatWithAgent(agentId, msg, attachments);
               setState(res.state);
               return res.reply;
             } catch (err) {
@@ -894,76 +1075,78 @@ export function App() {
         />
       )}
 
-      {/* MODALS */}
-      {showProjects && (
-        <ProjectsModal
-          state={state}
-          activeProjectId={activeProject?.id ?? null}
-          onSelect={handleSelectProject}
-          onDelete={handleDeleteProject}
-          onStartNew={() => {
-            setCommandMode('new');
-            setMobileView('office');
-            window.setTimeout(() => {
-              document.getElementById('boss-goal-input')?.focus();
-            }, 80);
-          }}
-          onClose={() => setShowProjects(false)}
-        />
-      )}
+      {/* LAZY-LOADED MODALS */}
+      <Suspense fallback={null}>
+        {showProjects && (
+          <LazyProjectsModal
+            state={state}
+            activeProjectId={activeProject?.id ?? null}
+            onSelect={handleSelectProject}
+            onDelete={handleDeleteProject}
+            onStartNew={() => {
+              setCommandMode('new');
+              setMobileView('office');
+              window.setTimeout(() => {
+                document.getElementById('boss-goal-input')?.focus();
+              }, 80);
+            }}
+            onClose={() => setShowProjects(false)}
+          />
+        )}
 
-      {showStandup && (
-        <StandupModal
-          state={state}
-          onStart={async (dir) => {
-            try {
-              const snap = await tacApi.startStandup(dir);
-              setState(snap);
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : 'Standup failed';
-              notify(msg);
-              if (/api key|ai & keys/i.test(msg)) {
-                setShowStandup(false);
-                setShowSettings(true);
+        {showStandup && (
+          <LazyStandupModal
+            state={state}
+            onStart={async (dir) => {
+              try {
+                const snap = await tacApi.startStandup(dir);
+                setState(snap);
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : 'Standup failed';
+                notify(msg);
+                if (/api key|ai & keys/i.test(msg)) {
+                  setShowStandup(false);
+                  setShowSettings(true);
+                }
               }
-            }
-          }}
-          onEnd={async () => {
-            const snap = await tacApi.endStandup();
-            setState(snap);
-          }}
-          onClose={() => setShowStandup(false)}
-        />
-      )}
+            }}
+            onEnd={async () => {
+              const snap = await tacApi.endStandup();
+              setState(snap);
+            }}
+            onClose={() => setShowStandup(false)}
+          />
+        )}
 
-      {showHire && (
-        <HireAgentModal
-          onHire={async (input) => {
-            const res = await tacApi.hireAgent(input);
-            setState(res.state);
-            notify(`Welcome aboard, ${input.name}!`);
-          }}
-          onClose={() => setShowHire(false)}
-        />
-      )}
+        {showHire && (
+          <LazyHireAgentModal
+            onHire={async (input) => {
+              const res = await tacApi.hireAgent(input);
+              setState(res.state);
+              notify(`Welcome aboard, ${input.name}!`);
+            }}
+            onClose={() => setShowHire(false)}
+          />
+        )}
 
-      {showSettings && (
-        <SettingsModal
-          settings={state.settings}
-          onSave={async (patch) => {
-            const snap = await tacApi.updateSettings(patch);
-            setState(snap);
-            notify('AI Provider & Guardrails saved!');
-          }}
-          onTestAi={async (override) => {
-            const res = await tacApi.testAiConnection(override);
-            setState(res.state);
-            notify(res.message);
-            return res;
-          }}
-          onClose={() => setShowSettings(false)}
-        />
-      )}
+        {showSettings && (
+          <LazySettingsModal
+            settings={state.settings}
+            onSave={async (patch) => {
+              const snap = await tacApi.updateSettings(patch);
+              setState(snap);
+              notify('AI Provider & Guardrails saved!');
+            }}
+            onTestAi={async (override) => {
+              const res = await tacApi.testAiConnection(override);
+              setState(res.state);
+              notify(res.message);
+              return res;
+            }}
+            onClose={() => setShowSettings(false)}
+          />
+        )}
+      </Suspense>
 
       {toast && (
         <div className="tac-toast" role="status">
