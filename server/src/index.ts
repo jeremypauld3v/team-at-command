@@ -1,0 +1,284 @@
+import 'dotenv/config';
+import path from 'node:path';
+import fs from 'node:fs';
+import http from 'node:http';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import cors from 'cors';
+import { WebSocketServer, WebSocket } from 'ws';
+import { CompanyEngine } from './orchestrator/CompanyEngine.js';
+import type { BlueprintId, IntegrationProvider } from '../../shared/types.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// Load root .env if present
+import dotenv from 'dotenv';
+dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+
+const PORT = Number(process.env.PORT || 4175);
+const engine = new CompanyEngine(process.env.GEMINI_API_KEY || '');
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: '4mb' }));
+
+// Health & State
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, app: 'TeamAtCommand (TAC)' });
+});
+
+app.get('/api/state', (_req, res) => {
+  res.json(engine.getSnapshot());
+});
+
+// Switch Blueprint
+app.post('/api/blueprint', (req, res) => {
+  try {
+    const { blueprintId } = req.body as { blueprintId: BlueprintId };
+    const snap = engine.switchBlueprint(blueprintId);
+    res.json(snap);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid blueprint' });
+  }
+});
+
+// Update Settings
+app.post('/api/settings', (req, res) => {
+  try {
+    const snap = engine.updateSettings(req.body ?? {});
+    res.json(snap);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid settings' });
+  }
+});
+
+// Test AI Provider Connection
+app.post('/api/settings/test-ai', async (req, res) => {
+  try {
+    const result = await engine.testAiConnection(req.body ?? {});
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      message: err instanceof Error ? err.message : 'AI connection test failed',
+    });
+  }
+});
+
+// Hire Custom Agent
+app.post('/api/agents/hire', (req, res) => {
+  try {
+    const agent = engine.hireAgent(req.body ?? {});
+    res.json({ agent, state: engine.getSnapshot() });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not hire agent' });
+  }
+});
+
+// Customize Existing Agent
+app.put('/api/agents/:id', (req, res) => {
+  try {
+    res.json(engine.updateAgent(req.params.id, req.body ?? {}));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Update failed' });
+  }
+});
+
+// Direct 1-on-1 Agent Chat
+app.post('/api/agents/:id/chat', async (req, res) => {
+  try {
+    const { message } = req.body as { message: string };
+    const result = await engine.chatWithAgent(req.params.id, message || '');
+    res.json({ ...result, state: engine.getSnapshot() });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Chat failed' });
+  }
+});
+
+// Launch Project
+app.post('/api/projects', async (req, res) => {
+  try {
+    const { goal, title } = req.body as { goal: string; title?: string };
+    const project = await engine.startProject(goal, title);
+    res.json({ project, state: engine.getSnapshot() });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to start project' });
+  }
+});
+
+// Switch Active Project
+app.post('/api/projects/:id/select', (req, res) => {
+  try {
+    res.json(engine.selectActiveProject(req.params.id));
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : 'Project not found' });
+  }
+});
+
+// Resume Interrupted Project Pipeline
+app.post('/api/projects/:id/resume', (req, res) => {
+  try {
+    res.json(engine.resumeProject(req.params.id));
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : 'Project not found' });
+  }
+});
+
+// Boss Direct Code Editor: Save File to Real Workspace
+app.put('/api/projects/:id/files', (req, res) => {
+  try {
+    const { path: filePath, content } = req.body as { path: string; content: string };
+    if (!filePath || typeof content !== 'string') {
+      res.status(400).json({ error: 'path and content are required' });
+      return;
+    }
+    res.json(engine.updateWorkspaceFile(req.params.id, filePath, content));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Save failed' });
+  }
+});
+
+// Trigger Real Sandboxed QA Verification Suite on Demand
+app.post('/api/projects/:id/test', async (req, res) => {
+  try {
+    const snap = await engine.runWorkspaceTests(req.params.id);
+    res.json(snap);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'QA test run failed' });
+  }
+});
+
+// Boss-Gated GitHub Branch & Pull Request Push
+app.post('/api/projects/:id/github-pr', async (req, res) => {
+  try {
+    const out = await engine.pushProjectToGitHub(req.params.id);
+    res.json(out);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'GitHub PR push failed' });
+  }
+});
+
+// Sync Sprint Cards to Enabled PM Tools (ClickUp, Trello, Linear)
+app.post('/api/projects/:id/sync-pm', async (req, res) => {
+  try {
+    const out = await engine.syncProjectToPmTools(req.params.id);
+    res.json(out);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'PM sync failed' });
+  }
+});
+
+// Export Project ZIP
+app.get('/api/projects/:id/zip', async (req, res) => {
+  try {
+    const { filename, buffer } = await engine.exportProjectZip(req.params.id);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(buffer);
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : 'Export failed' });
+  }
+});
+
+// Execution Target (Local vs Remote SSH Linux/VPS)
+app.put('/api/execution', (req, res) => {
+  try {
+    res.json(engine.updateExecutionTarget(req.body ?? {}));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid execution target' });
+  }
+});
+
+app.post('/api/execution/test', async (_req, res) => {
+  try {
+    res.json(await engine.testExecutionTarget());
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Execution test failed' });
+  }
+});
+
+// Phase 3 Integrations Hub
+app.put('/api/integrations/:provider', (req, res) => {
+  try {
+    const provider = req.params.provider as IntegrationProvider;
+    res.json(engine.updateIntegration(provider, req.body ?? {}));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Integration update failed' });
+  }
+});
+
+app.post('/api/integrations/:provider/test', async (req, res) => {
+  try {
+    const provider = req.params.provider as IntegrationProvider;
+    res.json(await engine.testIntegration(provider));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Integration test failed' });
+  }
+});
+
+// Resolve Boss Approval
+app.post('/api/approvals/:id', async (req, res) => {
+  try {
+    const { decision, bossNote } = req.body as {
+      decision: 'approve' | 'revise';
+      bossNote?: string;
+    };
+    const snap = await engine.resolveApproval(req.params.id, decision, bossNote);
+    res.json(snap);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Approval error' });
+  }
+});
+
+// Company Playbook
+app.post('/api/playbook', (req, res) => {
+  const { rule } = req.body as { rule: string };
+  if (!rule?.trim()) {
+    res.status(400).json({ error: 'Rule text is required' });
+    return;
+  }
+  engine.addPlaybookRule(rule, 'manual');
+  res.json(engine.getSnapshot());
+});
+
+app.delete('/api/playbook/:id', (req, res) => {
+  engine.deletePlaybookRule(req.params.id);
+  res.json(engine.getSnapshot());
+});
+
+// Conference Room Standup
+app.post('/api/standup/start', async (req, res) => {
+  const { directive } = req.body as { directive?: string };
+  const snap = await engine.callStandup(directive);
+  res.json(snap);
+});
+
+app.post('/api/standup/end', (_req, res) => {
+  res.json(engine.endStandup());
+});
+
+// Serve built client static files when available (single-port preview!)
+const clientDistDir = path.resolve(__dirname, '../../client/dist');
+if (fs.existsSync(clientDistDir)) {
+  app.use(express.static(clientDistDir));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api') || req.path.startsWith('/ws')) return next();
+    res.sendFile(path.join(clientDistDir, 'index.html'));
+  });
+}
+
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, path: '/ws' });
+
+wss.on('connection', (ws) => {
+  const send = (snapshot: unknown) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'state', payload: snapshot }));
+    }
+  };
+  const unsubscribe = engine.subscribe(send);
+  ws.on('close', () => unsubscribe());
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`[TeamAtCommand] Server running on http://localhost:${PORT}`);
+});

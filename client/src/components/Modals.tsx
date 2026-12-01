@@ -1,0 +1,651 @@
+import React, { useEffect, useState } from 'react';
+import {
+  CheckCircle2,
+  KeyRound,
+  Mic,
+  MicOff,
+  RefreshCw,
+  Trash2,
+  UserPlus,
+  Users,
+  Volume2,
+  VolumeX,
+  X,
+  XCircle,
+} from 'lucide-react';
+import type { AiProviderId, CompanySettings, CompanyStateSnapshot } from '../../../shared/types';
+import { AI_PROVIDERS, AI_PROVIDER_LIST } from '../../../shared/aiProviders';
+
+/* ================= CONFERENCE ROOM STANDUP MODAL ================= */
+interface StandupModalProps {
+  state: CompanyStateSnapshot;
+  onStart: (directive?: string) => Promise<void>;
+  onEnd: () => Promise<void>;
+  onClose: () => void;
+}
+
+export const StandupModal: React.FC<StandupModalProps> = ({
+  state,
+  onStart,
+  onEnd,
+  onClose,
+}) => {
+  const [directive, setDirective] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [speakAloud, setSpeakAloud] = useState(false);
+
+  useEffect(() => {
+    if (!speakAloud || !state.standupMessages.length || !('speechSynthesis' in window)) return;
+    const latest = state.standupMessages[state.standupMessages.length - 1];
+    if (!latest) return;
+    const utter = new SpeechSynthesisUtterance(`${latest.agentName} says: ${latest.message}`);
+    utter.rate = 1.05;
+    window.speechSynthesis.speak(utter);
+  }, [state.standupMessages.length, speakAloud]);
+
+  const toggleVoice = () => {
+    const SpeechRec =
+      (window as unknown as Record<string, unknown>).SpeechRecognition ||
+      (window as unknown as Record<string, unknown>).webkitSpeechRecognition;
+
+    if (!SpeechRec) {
+      alert('Voice recognition is not supported in this browser — type your directive below!');
+      return;
+    }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const rec = new (SpeechRec as any)();
+    rec.lang = 'en-PH';
+    rec.interimResults = false;
+    rec.onstart = () => setListening(true);
+    rec.onend = () => setListening(false);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    rec.onresult = (event: any) => {
+      const transcript = event.results?.[0]?.[0]?.transcript ?? '';
+      if (transcript) setDirective((prev) => (prev ? `${prev} ${transcript}` : transcript));
+    };
+    rec.start();
+  };
+
+  const handleCall = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoading(true);
+    try {
+      await onStart(directive.trim() || undefined);
+      setDirective('');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Conference Room Standup">
+      <div className="modal-card">
+        <div className="modal-head">
+          <div className="modal-title-row">
+            <Users size={18} />
+            <h3>Conference Room · 1-Minute Standup</h3>
+          </div>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <button
+              type="button"
+              className="btn-secondary-sm"
+              onClick={() => {
+                if (speakAloud && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+                setSpeakAloud((s) => !s);
+              }}
+              title="Toggle spoken bot voice updates"
+            >
+              {speakAloud ? <Volume2 size={14} /> : <VolumeX size={14} />}
+              <span>{speakAloud ? 'Voice ON' : 'Muted'}</span>
+            </button>
+            <button type="button" className="icon-btn-muted" onClick={onClose}>
+              <X size={18} />
+            </button>
+          </div>
+        </div>
+
+        <p className="modal-sub">
+          Gather every AI employee (and your Boss avatar) at the conference table for updates or a
+          team-wide Taglish/English directive.
+        </p>
+
+        <form className="standup-form" onSubmit={handleCall}>
+          <input
+            type="text"
+            className="text-input"
+            placeholder="Optional Boss directive (e.g. Prioritize mobile speed & dark mode)..."
+            value={directive}
+            onChange={(e) => setDirective(e.target.value)}
+          />
+          <button
+            type="button"
+            className={`btn-secondary-sm ${listening ? 'recording' : ''}`}
+            onClick={toggleVoice}
+            title="Speak directive"
+          >
+            {listening ? <MicOff size={15} /> : <Mic size={15} />}
+          </button>
+          <button type="submit" className="btn-primary-sm" disabled={loading}>
+            {loading ? 'Gathering...' : 'Call Standup'}
+          </button>
+        </form>
+
+        <div className="standup-feed">
+          {state.standupMessages.length === 0 ? (
+            <p className="muted-center">Press "Call Standup" to summon the team to the table.</p>
+          ) : (
+            state.standupMessages.map((msg, idx) => (
+              <div key={idx} className="standup-line">
+                <div className="standup-who">
+                  <strong>{msg.agentName}</strong>
+                  <span>{msg.role}</span>
+                </div>
+                <p>{msg.message}</p>
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="modal-foot">
+          <button
+            type="button"
+            className="btn-secondary-sm"
+            onClick={async () => {
+              await onEnd();
+              onClose();
+            }}
+          >
+            Dismiss Team Back to Desks
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* ================= ZERO-CODE HIRE AGENT MODAL ================= */
+interface HireModalProps {
+  onHire: (input: {
+    name: string;
+    role: string;
+    department: string;
+    systemPrompt: string;
+    modelTier: 'fast' | 'pro';
+  }) => Promise<void>;
+  onClose: () => void;
+}
+
+export const HireAgentModal: React.FC<HireModalProps> = ({ onHire, onClose }) => {
+  const [name, setName] = useState('');
+  const [role, setRole] = useState('');
+  const [department, setDepartment] = useState('Engineering');
+  const [systemPrompt, setSystemPrompt] = useState('');
+  const [modelTier, setModelTier] = useState<'fast' | 'pro'>('fast');
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || !role.trim()) {
+      setError('Please enter both a name and a role.');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      await onHire({ name, role, department, systemPrompt, modelTier });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to hire teammate.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Hire AI Employee">
+      <div className="modal-card">
+        <div className="modal-head">
+          <div className="modal-title-row">
+            <UserPlus size={18} />
+            <h3>Hire New AI Employee</h3>
+          </div>
+          <button type="button" className="icon-btn-muted" onClick={onClose}>
+            <X size={18} />
+          </button>
+        </div>
+
+        <form className="stacked-form" onSubmit={handleSubmit}>
+          <div className="form-grid-2">
+            <label>
+              <span>Name</span>
+              <input
+                type="text"
+                className="text-input"
+                placeholder="e.g. Marco"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+              />
+            </label>
+            <label>
+              <span>Role Title</span>
+              <input
+                type="text"
+                className="text-input"
+                placeholder="e.g. Mobile Dev / SEO Lead"
+                value={role}
+                onChange={(e) => setRole(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="form-grid-2">
+            <label>
+              <span>Department</span>
+              <input
+                type="text"
+                className="text-input"
+                value={department}
+                onChange={(e) => setDepartment(e.target.value)}
+              />
+            </label>
+            <label>
+              <span>Model Tier</span>
+              <select
+                className="text-input"
+                value={modelTier}
+                onChange={(e) => setModelTier(e.target.value as 'fast' | 'pro')}
+              >
+                <option value="fast">Fast (Budget-Friendly)</option>
+                <option value="pro">Pro (Deep Coding / Strategy)</option>
+              </select>
+            </label>
+          </div>
+          <label>
+            <span>Specialty & Instructions</span>
+            <textarea
+              className="input-note"
+              rows={3}
+              placeholder="Describe how this employee thinks, writes, or codes..."
+              value={systemPrompt}
+              onChange={(e) => setSystemPrompt(e.target.value)}
+            />
+          </label>
+          {error && <p className="error-text">{error}</p>}
+          <div className="modal-foot">
+            <button type="button" className="btn-secondary-sm" onClick={onClose}>
+              Cancel
+            </button>
+            <button type="submit" className="btn-primary-sm" disabled={saving}>
+              {saving ? 'Onboarding...' : 'Hire & Assign Desk'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
+/* ================= AI PROVIDERS, API KEYS & GOVERNANCE MODAL ================= */
+interface SettingsModalProps {
+  settings: CompanySettings;
+  onSave: (patch: {
+    mode?: 'live' | 'demo';
+    aiProvider?: AiProviderId;
+    customBaseUrl?: string;
+    apiKey?: string;
+    clearApiKey?: boolean;
+    fastModel?: string;
+    proModel?: string;
+    budgetCapUsd?: number;
+    maxLoopTurns?: number;
+    requirePlanApproval?: boolean;
+    requireFinalApproval?: boolean;
+  }) => Promise<void>;
+  onTestAi: (override?: {
+    aiProvider?: AiProviderId;
+    apiKey?: string;
+    customBaseUrl?: string;
+    model?: string;
+  }) => Promise<{ ok: boolean; message: string }>;
+  onClose: () => void;
+}
+
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  settings,
+  onSave,
+  onTestAi,
+  onClose,
+}) => {
+  const [mode, setMode] = useState<'live' | 'demo'>(settings.mode);
+  const [aiProvider, setAiProvider] = useState<AiProviderId>(settings.aiProvider || 'gemini');
+  const [apiKey, setApiKey] = useState('');
+  const [customBaseUrl, setCustomBaseUrl] = useState(settings.customBaseUrl || '');
+  const [fastModel, setFastModel] = useState(settings.fastModel);
+  const [proModel, setProModel] = useState(settings.proModel);
+  const [budgetCapUsd, setBudgetCapUsd] = useState(
+    settings.budgetCapUsd > 0 ? settings.budgetCapUsd : 2.0
+  );
+  const [unlimitedBudget, setUnlimitedBudget] = useState(settings.budgetCapUsd <= 0);
+  const [maxLoopTurns, setMaxLoopTurns] = useState(settings.maxLoopTurns);
+  const [requirePlanApproval, setRequirePlanApproval] = useState(settings.requirePlanApproval);
+  const [requireFinalApproval, setRequireFinalApproval] = useState(settings.requireFinalApproval);
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testBanner, setTestBanner] = useState<{ ok: boolean; message: string } | null>(
+    settings.lastAiTestMessage
+      ? { ok: settings.lastAiTestStatus === 'ok', message: settings.lastAiTestMessage }
+      : null
+  );
+
+  const spec = AI_PROVIDERS[aiProvider];
+  const savedProviderKey = settings.providerKeys?.[aiProvider];
+
+  const handleSelectProvider = (next: AiProviderId) => {
+    setAiProvider(next);
+    setApiKey('');
+    setTestBanner(null);
+    const nextSpec = AI_PROVIDERS[next];
+    if (next === settings.aiProvider) {
+      setFastModel(settings.fastModel);
+      setProModel(settings.proModel);
+      setCustomBaseUrl(settings.customBaseUrl || '');
+    } else {
+      setFastModel(nextSpec.defaultFastModel);
+      setProModel(nextSpec.defaultProModel);
+      setCustomBaseUrl(next === 'ollama' ? nextSpec.defaultBaseUrl : '');
+    }
+  };
+
+  const handleTest = async () => {
+    setTesting(true);
+    try {
+      const res = await onTestAi({
+        aiProvider,
+        ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+        ...(customBaseUrl.trim() ? { customBaseUrl: customBaseUrl.trim() } : {}),
+        model: fastModel.trim() || spec.defaultFastModel,
+      });
+      setTestBanner({ ok: res.ok, message: res.message });
+    } catch (err) {
+      setTestBanner({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Connection test failed.',
+      });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleClearKey = async () => {
+    setSaving(true);
+    try {
+      await onSave({ aiProvider, clearApiKey: true });
+      setApiKey('');
+      setTestBanner({ ok: false, message: `Cleared saved ${spec.label} API key.` });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await onSave({
+        mode,
+        aiProvider,
+        customBaseUrl: customBaseUrl.trim(),
+        ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+        fastModel: fastModel.trim() || spec.defaultFastModel,
+        proModel: proModel.trim() || spec.defaultProModel,
+        budgetCapUsd: unlimitedBudget ? 0 : Number(budgetCapUsd),
+        maxLoopTurns: Number(maxLoopTurns),
+        requirePlanApproval,
+        requireFinalApproval,
+      });
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="AI Engine & Keys">
+      <div className="modal-card modal-card-lg">
+        <div className="modal-head">
+          <div className="modal-title-row">
+            <KeyRound size={18} />
+            <h3>AI Provider, API Keys & Guardrails</h3>
+          </div>
+          <button type="button" className="icon-btn-muted" onClick={onClose}>
+            <X size={18} />
+          </button>
+        </div>
+
+        <form className="stacked-form" onSubmit={handleSave}>
+          <div className="segmented-2">
+            <button
+              type="button"
+              className={`seg-btn ${mode === 'live' ? 'active' : ''}`}
+              onClick={() => setMode('live')}
+            >
+              Live AI Engine
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${mode === 'demo' ? 'active' : ''}`}
+              onClick={() => setMode('demo')}
+            >
+              Demo Simulator ($0)
+            </button>
+          </div>
+
+          <div className="mini-field">
+            <span>Choose AI Provider</span>
+            <div className="provider-grid">
+              {AI_PROVIDER_LIST.map((p) => {
+                const keyInfo = settings.providerKeys?.[p.id];
+                const ready = !p.needsApiKey || Boolean(keyInfo?.hasKey);
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={`provider-pill-btn ${aiProvider === p.id ? 'active' : ''}`}
+                    onClick={() => handleSelectProvider(p.id)}
+                  >
+                    <span className="provider-pill-top">
+                      <strong>{p.shortLabel}</strong>
+                      <span
+                        className={`mini-dot ${ready ? 'dot-green' : 'dot-amber'}`}
+                        title={ready ? 'Ready' : 'API key not set'}
+                      />
+                    </span>
+                    <small>{p.label}</small>
+                  </button>
+                );
+              })}
+            </div>
+            <p className="connect-sub" style={{ marginTop: 4 }}>
+              {spec.note}
+            </p>
+          </div>
+
+          {spec.needsApiKey ? (
+            <label>
+              <span>
+                {spec.label} API Key{' '}
+                {savedProviderKey?.hasKey ? `(Saved: ${savedProviderKey.masked})` : '(Not set yet)'}
+              </span>
+              <div className="ai-key-row">
+                <input
+                  type="password"
+                  className="text-input"
+                  placeholder={
+                    savedProviderKey?.hasKey
+                      ? `Paste new key to replace (${spec.keyPlaceholder})`
+                      : spec.keyPlaceholder
+                  }
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                />
+                {savedProviderKey?.hasKey && (
+                  <button
+                    type="button"
+                    className="btn-secondary-sm"
+                    onClick={handleClearKey}
+                    title={`Remove saved ${spec.label} key`}
+                    disabled={saving}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                )}
+              </div>
+            </label>
+          ) : (
+            <label>
+              <span>Local Ollama / LM Studio Endpoint (OpenAI-Compatible)</span>
+              <input
+                type="text"
+                className="text-input"
+                placeholder={spec.defaultBaseUrl}
+                value={customBaseUrl}
+                onChange={(e) => setCustomBaseUrl(e.target.value)}
+              />
+            </label>
+          )}
+
+          {spec.needsApiKey && (
+            <label>
+              <span>Custom Base URL (Optional — leave blank for default)</span>
+              <input
+                type="text"
+                className="text-input"
+                placeholder={spec.defaultBaseUrl}
+                value={customBaseUrl}
+                onChange={(e) => setCustomBaseUrl(e.target.value)}
+              />
+            </label>
+          )}
+
+          <div className="form-grid-2">
+            <label>
+              <span>Fast Tier Model (PM, QA, Chat)</span>
+              <input
+                type="text"
+                list={`fast-models-${aiProvider}`}
+                className="text-input"
+                value={fastModel}
+                onChange={(e) => setFastModel(e.target.value)}
+                placeholder={spec.defaultFastModel}
+              />
+              <datalist id={`fast-models-${aiProvider}`}>
+                {spec.fastModels.map((m) => (
+                  <option key={m} value={m} />
+                ))}
+              </datalist>
+            </label>
+            <label>
+              <span>Pro / Coding Model (Dev, Architect)</span>
+              <input
+                type="text"
+                list={`pro-models-${aiProvider}`}
+                className="text-input"
+                value={proModel}
+                onChange={(e) => setProModel(e.target.value)}
+                placeholder={spec.defaultProModel}
+              />
+              <datalist id={`pro-models-${aiProvider}`}>
+                {spec.proModels.map((m) => (
+                  <option key={m} value={m} />
+                ))}
+              </datalist>
+            </label>
+          </div>
+
+          <div className="ai-test-row">
+            <button
+              type="button"
+              className="btn-secondary-sm"
+              disabled={testing}
+              onClick={handleTest}
+            >
+              <RefreshCw size={14} /> {testing ? 'Testing Connection...' : `Test ${spec.shortLabel} Connection`}
+            </button>
+            <span className="cap-chip">Keys stay private on server SQLite</span>
+          </div>
+
+          {testBanner && (
+            <div className={`ai-test-banner ${testBanner.ok ? 'banner-ok' : 'banner-err'}`}>
+              {testBanner.ok ? <CheckCircle2 size={15} /> : <XCircle size={15} />}
+              <span>{testBanner.message}</span>
+            </div>
+          )}
+
+          <div className="form-grid-2">
+            <label>
+              <span className="budget-cap-label">
+                <span>Budget Cap (USD)</span>
+                <label className="unlim-toggle">
+                  <input
+                    type="checkbox"
+                    checked={unlimitedBudget}
+                    onChange={(e) => setUnlimitedBudget(e.target.checked)}
+                  />
+                  Unlimited
+                </label>
+              </span>
+              <input
+                type="number"
+                step="0.25"
+                min="0.1"
+                disabled={unlimitedBudget}
+                className="text-input"
+                value={budgetCapUsd}
+                onChange={(e) => setBudgetCapUsd(Number(e.target.value))}
+              />
+            </label>
+            <label>
+              <span>Anti-Loop Max Revisions</span>
+              <input
+                type="number"
+                min="1"
+                max="5"
+                className="text-input"
+                value={maxLoopTurns}
+                onChange={(e) => setMaxLoopTurns(Number(e.target.value))}
+              />
+            </label>
+          </div>
+
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={requirePlanApproval}
+              onChange={(e) => setRequirePlanApproval(e.target.checked)}
+            />
+            <span>Require Boss Approval after Plan / PRD stage</span>
+          </label>
+
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={requireFinalApproval}
+              onChange={(e) => setRequireFinalApproval(e.target.checked)}
+            />
+            <span>Require Boss Sign-Off on Final Deliverable</span>
+          </label>
+
+          <div className="modal-foot">
+            <button type="button" className="btn-secondary-sm" onClick={onClose}>
+              Cancel
+            </button>
+            <button type="submit" className="btn-primary-sm" disabled={saving}>
+              {saving ? 'Saving...' : 'Save AI & Guardrails'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};

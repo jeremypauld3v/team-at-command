@@ -1,0 +1,182 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { AgentRunner, callAiProvider, type FetchLike } from './AgentRunner.js';
+import { estimateTokenCost, maskApiKey } from './Guardrails.js';
+
+function mockJsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+test('callAiProvider routes OpenAI Chat Completions with Bearer header and parses usage', async () => {
+  let capturedUrl = '';
+  let capturedHeaders: Record<string, string> = {};
+  let capturedBody: Record<string, unknown> = {};
+
+  const fakeFetch: FetchLike = async (url, init) => {
+    capturedUrl = String(url);
+    capturedHeaders = (init?.headers as Record<string, string>) ?? {};
+    capturedBody = JSON.parse(String(init?.body || '{}'));
+    return mockJsonResponse({
+      choices: [{ message: { content: 'READY from OpenAI' } }],
+      usage: { prompt_tokens: 18, completion_tokens: 6 },
+    });
+  };
+
+  const res = await callAiProvider(
+    {
+      provider: 'openai',
+      apiKey: 'sk-proj-test-secret-9999',
+      model: 'gpt-4.1-mini',
+      systemInstruction: 'Be concise.',
+      prompt: 'Ping',
+      temperature: 0,
+      maxOutputTokens: 32,
+      timeoutMs: 5000,
+    },
+    fakeFetch
+  );
+
+  assert.equal(capturedUrl, 'https://api.openai.com/v1/chat/completions');
+  assert.equal(capturedHeaders.Authorization, 'Bearer sk-proj-test-secret-9999');
+  assert.equal(capturedBody.model, 'gpt-4.1-mini');
+  assert.equal(res.text, 'READY from OpenAI');
+  assert.equal(res.inputTokens, 18);
+  assert.equal(res.outputTokens, 6);
+});
+
+test('callAiProvider routes Anthropic Claude Messages API with x-api-key and anthropic-version', async () => {
+  let capturedUrl = '';
+  let capturedHeaders: Record<string, string> = {};
+  let capturedBody: Record<string, unknown> = {};
+
+  const fakeFetch: FetchLike = async (url, init) => {
+    capturedUrl = String(url);
+    capturedHeaders = (init?.headers as Record<string, string>) ?? {};
+    capturedBody = JSON.parse(String(init?.body || '{}'));
+    return mockJsonResponse({
+      content: [{ type: 'text', text: 'READY from Claude' }],
+      usage: { input_tokens: 24, output_tokens: 8 },
+    });
+  };
+
+  const res = await callAiProvider(
+    {
+      provider: 'anthropic',
+      apiKey: 'sk-ant-test-1234',
+      model: 'claude-sonnet-4-5',
+      systemInstruction: 'Act as Senior Architect.',
+      prompt: 'Ping',
+      temperature: 0.2,
+      maxOutputTokens: 64,
+      timeoutMs: 5000,
+    },
+    fakeFetch
+  );
+
+  assert.equal(capturedUrl, 'https://api.anthropic.com/v1/messages');
+  assert.equal(capturedHeaders['x-api-key'], 'sk-ant-test-1234');
+  assert.equal(capturedHeaders['anthropic-version'], '2023-06-01');
+  assert.equal(capturedBody.system, 'Act as Senior Architect.');
+  assert.equal(res.text, 'READY from Claude');
+  assert.equal(res.inputTokens, 24);
+  assert.equal(res.outputTokens, 8);
+});
+
+test('callAiProvider routes OpenRouter with HTTP-Referer and X-Title headers', async () => {
+  let capturedUrl = '';
+  let capturedHeaders: Record<string, string> = {};
+
+  const fakeFetch: FetchLike = async (url, init) => {
+    capturedUrl = String(url);
+    capturedHeaders = (init?.headers as Record<string, string>) ?? {};
+    return mockJsonResponse({
+      choices: [{ message: { content: 'READY from OpenRouter' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 4 },
+    });
+  };
+
+  const res = await callAiProvider(
+    {
+      provider: 'openrouter',
+      apiKey: 'sk-or-v1-abc',
+      model: 'anthropic/claude-sonnet-4',
+      systemInstruction: 'Hi',
+      prompt: 'Ping',
+      temperature: 0,
+      maxOutputTokens: 32,
+      timeoutMs: 5000,
+    },
+    fakeFetch
+  );
+
+  assert.equal(capturedUrl, 'https://openrouter.ai/api/v1/chat/completions');
+  assert.equal(capturedHeaders.Authorization, 'Bearer sk-or-v1-abc');
+  assert.equal(capturedHeaders['X-Title'], 'TeamAtCommand (TAC)');
+  assert.equal(res.text, 'READY from OpenRouter');
+});
+
+test('callAiProvider routes Local Ollama with custom baseUrl and zero API key + $0 cost', async () => {
+  let capturedUrl = '';
+  let capturedHeaders: Record<string, string> = {};
+
+  const fakeFetch: FetchLike = async (url, init) => {
+    capturedUrl = String(url);
+    capturedHeaders = (init?.headers as Record<string, string>) ?? {};
+    return mockJsonResponse({
+      choices: [{ message: { content: 'READY local' } }],
+      usage: { prompt_tokens: 1000, completion_tokens: 500 },
+    });
+  };
+
+  const res = await callAiProvider(
+    {
+      provider: 'ollama',
+      apiKey: '',
+      baseUrl: 'http://192.168.1.25:11434/v1/',
+      model: 'qwen2.5-coder:14b',
+      systemInstruction: 'Local dev',
+      prompt: 'Ping',
+      temperature: 0,
+      maxOutputTokens: 32,
+      timeoutMs: 5000,
+    },
+    fakeFetch
+  );
+
+  assert.equal(capturedUrl, 'http://192.168.1.25:11434/v1/chat/completions');
+  assert.equal(capturedHeaders.Authorization, undefined);
+  assert.equal(res.text, 'READY local');
+
+  const cost = estimateTokenCost('qwen2.5-coder:14b', res.inputTokens, res.outputTokens, true);
+  assert.equal(cost.estimatedCostUsd, 0);
+  assert.equal(cost.totalTokens, 1500);
+});
+
+test('AgentRunner.testConnection enforces required API keys and succeeds when provider replies', async () => {
+  const runner = new AgentRunner(async () =>
+    mockJsonResponse({
+      choices: [{ message: { content: 'READY' } }],
+      usage: { prompt_tokens: 5, completion_tokens: 2 },
+    })
+  );
+
+  const missingKey = await runner.testConnection({
+    provider: 'deepseek',
+    apiKey: '',
+    model: 'deepseek-chat',
+  });
+  assert.equal(missingKey.ok, false);
+  assert.match(missingKey.message, /DeepSeek API key/i);
+
+  const okRes = await runner.testConnection({
+    provider: 'deepseek',
+    apiKey: 'sk-deepseek-valid',
+    model: 'deepseek-chat',
+  });
+  assert.equal(okRes.ok, true);
+  assert.match(okRes.message, /Connected to DeepSeek/);
+  assert.equal(maskApiKey('sk-deepseek-valid'), 'sk-dee••••••alid');
+});

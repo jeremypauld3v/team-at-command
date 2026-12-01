@@ -1,0 +1,860 @@
+import React, { useEffect, useState } from 'react';
+import {
+  BookOpen,
+  Check,
+  CheckCircle2,
+  Code2,
+  Download,
+  ExternalLink,
+  FileDiff,
+  FileText,
+  FlaskConical,
+  GitPullRequest,
+  Inbox,
+  Kanban,
+  Play,
+  Plug,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Terminal,
+  Trash2,
+  UserPlus,
+  XCircle,
+} from 'lucide-react';
+import type {
+  CompanyStateSnapshot,
+  ExecutionTargetUpdate,
+  IntegrationProvider,
+  IntegrationUpdateInput,
+  ProjectArtifact,
+} from '../../../shared/types';
+import { ConnectPanel } from './ConnectPanel';
+import type { RuntimeConnectionMode } from '../api';
+
+export type PanelTab = 'inbox' | 'studio' | 'sprint' | 'connect';
+
+interface WorkPanelProps {
+  state: CompanyStateSnapshot;
+  runtimeMode: RuntimeConnectionMode;
+  serverUrl: string;
+  onChangeServerUrl: (url: string) => Promise<{ ok: boolean; message: string }>;
+  activeTab: PanelTab;
+  onChangeTab: (tab: PanelTab) => void;
+  onResolveApproval: (id: string, decision: 'approve' | 'revise', note?: string) => Promise<void>;
+  onSaveWorkspaceFile: (projectId: string, path: string, content: string) => Promise<void>;
+  onRunWorkspaceTests: (projectId: string) => Promise<void>;
+  onPushGitHubPR: (projectId: string) => Promise<void>;
+  onSyncPmTools: (projectId: string) => Promise<void>;
+  onOpenAiSettings: () => void;
+  onTestAi: () => Promise<{ ok: boolean; message: string }>;
+  onUpdateExecution: (patch: ExecutionTargetUpdate) => Promise<void>;
+  onTestExecution: () => Promise<void>;
+  onUpdateIntegration: (provider: IntegrationProvider, patch: IntegrationUpdateInput) => Promise<void>;
+  onTestIntegration: (provider: IntegrationProvider) => Promise<string>;
+  onAddPlaybookRule: (rule: string) => Promise<void>;
+  onDeletePlaybookRule: (id: string) => Promise<void>;
+  onSelectAgent: (agentId: string) => void;
+  onOpenHire: () => void;
+}
+
+export const WorkPanel: React.FC<WorkPanelProps> = ({
+  state,
+  runtimeMode,
+  serverUrl,
+  onChangeServerUrl,
+  activeTab,
+  onChangeTab,
+  onResolveApproval,
+  onSaveWorkspaceFile,
+  onRunWorkspaceTests,
+  onPushGitHubPR,
+  onSyncPmTools,
+  onOpenAiSettings,
+  onTestAi,
+  onUpdateExecution,
+  onTestExecution,
+  onUpdateIntegration,
+  onTestIntegration,
+  onAddPlaybookRule,
+  onDeletePlaybookRule,
+  onSelectAgent,
+  onOpenHire,
+}) => {
+  const [inboxMode, setInboxMode] = useState<'approvals' | 'activity'>('approvals');
+  const [studioSub, setStudioSub] = useState<'preview' | 'editor' | 'diffs' | 'terminal' | 'docs'>('preview');
+  const [sprintSub, setSprintSub] = useState<'board' | 'team' | 'playbook'>('board');
+
+  const [revisionNotes, setRevisionNotes] = useState<Record<string, string>>({});
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
+  const [selectedFilePath, setSelectedFilePath] = useState<string>('');
+  const [draftContent, setDraftContent] = useState<string>('');
+  const [isDirty, setIsDirty] = useState(false);
+  const [savingFile, setSavingFile] = useState(false);
+  const [runningTests, setRunningTests] = useState(false);
+  const [pushingPr, setPushingPr] = useState(false);
+  const [syncingPm, setSyncingPm] = useState(false);
+  const [newRule, setNewRule] = useState('');
+
+  const activeProject =
+    state.projects.find((p) => p.id === state.activeProjectId) ?? state.projects[0] ?? null;
+  const workspace = activeProject ? state.workspaces?.[activeProject.id] ?? null : null;
+  const workspaceFiles = workspace?.files ?? [];
+  const workspaceDiffs = workspace?.diffs ?? [];
+  const previewHtml =
+    workspace?.previewHtml ??
+    state.artifacts.find((a) => (!activeProject || a.projectId === activeProject.id) && a.previewHtml)
+      ?.previewHtml ??
+    null;
+
+  const projectTasks = activeProject
+    ? state.tasks
+        .filter((t) => t.projectId === activeProject.id)
+        .sort((a, b) => a.stageIndex - b.stageIndex)
+    : [];
+  const projectArtifacts = activeProject
+    ? state.artifacts.filter((a) => a.projectId === activeProject.id)
+    : state.artifacts;
+  const projectTerminalLogs = activeProject
+    ? (state.terminalLogs ?? []).filter((l) => l.projectId === activeProject.id)
+    : state.terminalLogs ?? [];
+
+  const pendingApprovals = state.approvals.filter((a) => a.status === 'pending');
+  const currentArtifact: ProjectArtifact | null =
+    projectArtifacts.find((a) => a.id === selectedArtifactId) ?? projectArtifacts[0] ?? null;
+
+  useEffect(() => {
+    if (!workspaceFiles.length) {
+      setSelectedFilePath('');
+      setDraftContent('');
+      setIsDirty(false);
+      return;
+    }
+    const current = workspaceFiles.find((f) => f.path === selectedFilePath) ?? workspaceFiles[0];
+    if (current.path !== selectedFilePath) {
+      setSelectedFilePath(current.path);
+      setDraftContent(current.content);
+      setIsDirty(false);
+    } else if (!isDirty && current.content !== draftContent) {
+      setDraftContent(current.content);
+    }
+  }, [workspaceFiles, selectedFilePath, isDirty, draftContent]);
+
+  const handleSelectFile = (path: string) => {
+    const file = workspaceFiles.find((f) => f.path === path);
+    if (!file) return;
+    setSelectedFilePath(file.path);
+    setDraftContent(file.content);
+    setIsDirty(false);
+  };
+
+  const handleSaveFile = async (alsoRunTests = false) => {
+    if (!activeProject || !selectedFilePath) return;
+    setSavingFile(true);
+    try {
+      await onSaveWorkspaceFile(activeProject.id, selectedFilePath, draftContent);
+      setIsDirty(false);
+      if (alsoRunTests) {
+        setRunningTests(true);
+        await onRunWorkspaceTests(activeProject.id);
+      }
+    } finally {
+      setSavingFile(false);
+      setRunningTests(false);
+    }
+  };
+
+  const handleRunTestsOnly = async () => {
+    if (!activeProject || runningTests) return;
+    setRunningTests(true);
+    try {
+      await onRunWorkspaceTests(activeProject.id);
+    } finally {
+      setRunningTests(false);
+    }
+  };
+
+  const handlePushPr = async () => {
+    if (!activeProject || pushingPr) return;
+    setPushingPr(true);
+    try {
+      await onPushGitHubPR(activeProject.id);
+    } finally {
+      setPushingPr(false);
+    }
+  };
+
+  const handleSyncPm = async () => {
+    if (!activeProject || syncingPm) return;
+    setSyncingPm(true);
+    try {
+      await onSyncPmTools(activeProject.id);
+    } finally {
+      setSyncingPm(false);
+    }
+  };
+
+  const handleDecision = async (id: string, decision: 'approve' | 'revise') => {
+    setBusyId(id);
+    try {
+      await onResolveApproval(id, decision, revisionNotes[id]);
+      setRevisionNotes((prev) => ({ ...prev, [id]: '' }));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleAddRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newRule.trim()) return;
+    await onAddPlaybookRule(newRule.trim());
+    setNewRule('');
+  };
+
+  const getAgentName = (id: string) => state.agents.find((a) => a.id === id)?.name ?? 'Teammate';
+
+  return (
+    <section className="work-panel" aria-label="Pocket CEO Workspace">
+      {/* DECLUTTERED 4-TAB NAVIGATION */}
+      <nav className="panel-tabs panel-tabs-4" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'inbox'}
+          className={`panel-tab ${activeTab === 'inbox' ? 'active' : ''}`}
+          onClick={() => onChangeTab('inbox')}
+        >
+          <Inbox size={15} />
+          <span>Inbox</span>
+          {pendingApprovals.length > 0 && (
+            <span className="tab-badge">{pendingApprovals.length}</span>
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'studio'}
+          className={`panel-tab ${activeTab === 'studio' ? 'active' : ''}`}
+          onClick={() => onChangeTab('studio')}
+        >
+          <Code2 size={15} />
+          <span>Studio</span>
+          {workspace?.lastTestRun && (
+            <span className={`qa-dot ${workspace.lastTestRun.passed ? 'qa-pass' : 'qa-fail'}`} />
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'sprint'}
+          className={`panel-tab ${activeTab === 'sprint' ? 'active' : ''}`}
+          onClick={() => onChangeTab('sprint')}
+        >
+          <Kanban size={15} />
+          <span>Sprint</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'connect'}
+          className={`panel-tab ${activeTab === 'connect' ? 'active' : ''}`}
+          onClick={() => onChangeTab('connect')}
+        >
+          <Plug size={15} />
+          <span>Connect</span>
+        </button>
+      </nav>
+
+      <div className="panel-body">
+        {/* ==================== 1. INBOX TAB (APPROVALS + FEED) ==================== */}
+        {activeTab === 'inbox' && (
+          <div className="tab-pane">
+            <div className="segmented-2">
+              <button
+                type="button"
+                className={`seg-btn ${inboxMode === 'approvals' ? 'active' : ''}`}
+                onClick={() => setInboxMode('approvals')}
+              >
+                Boss Decisions ({pendingApprovals.length})
+              </button>
+              <button
+                type="button"
+                className={`seg-btn ${inboxMode === 'activity' ? 'active' : ''}`}
+                onClick={() => setInboxMode('activity')}
+              >
+                Live Activity ({state.activity.length})
+              </button>
+            </div>
+
+            {inboxMode === 'approvals' ? (
+              pendingApprovals.length === 0 ? (
+                <div className="empty-state">
+                  <CheckCircle2 size={28} className="empty-icon" />
+                  <h3>Inbox Clear, Boss</h3>
+                  <p>
+                    Give your team a goal in the Command Bar below. They will design, write
+                    multi-file code, run QA tests, and walk to the CEO Corner when they need your
+                    sign-off.
+                  </p>
+                </div>
+              ) : (
+                <div className="approval-list">
+                  {pendingApprovals.map((appr) => {
+                    const linkedArt = state.artifacts.find((a) => a.id === appr.artifactId);
+                    return (
+                      <article key={appr.id} className="approval-card">
+                        <div className="approval-meta">
+                          <span className={`pill pill-${appr.type}`}>
+                            {appr.type.replace('_', ' ')}
+                          </span>
+                          <button
+                            type="button"
+                            className="link-inline"
+                            onClick={() => onSelectAgent(appr.agentId)}
+                          >
+                            From {getAgentName(appr.agentId)}
+                          </button>
+                        </div>
+                        <h4>{appr.title}</h4>
+                        <p className="approval-summary">{appr.summary}</p>
+                        <div className="approval-links">
+                          {linkedArt && (
+                            <button
+                              type="button"
+                              className="btn-ghost-sm"
+                              onClick={() => {
+                                setSelectedArtifactId(linkedArt.id);
+                                setStudioSub(previewHtml ? 'preview' : 'docs');
+                                onChangeTab('studio');
+                              }}
+                            >
+                              <ExternalLink size={14} /> Open in Studio (v{linkedArt.version})
+                            </button>
+                          )}
+                          {workspace?.lastTestRun && (
+                            <button
+                              type="button"
+                              className="btn-ghost-sm"
+                              onClick={() => {
+                                setStudioSub('terminal');
+                                onChangeTab('studio');
+                              }}
+                            >
+                              <Terminal size={14} /> QA:{' '}
+                              {workspace.lastTestRun.passed
+                                ? `${workspace.lastTestRun.passedChecks}/${workspace.lastTestRun.totalChecks} Passed`
+                                : `${workspace.lastTestRun.failedChecks} Failed`}
+                            </button>
+                          )}
+                        </div>
+                        <textarea
+                          className="input-note"
+                          rows={2}
+                          placeholder="Optional Boss feedback (saved automatically to Company Playbook on Revise)..."
+                          value={revisionNotes[appr.id] ?? ''}
+                          onChange={(e) =>
+                            setRevisionNotes((prev) => ({ ...prev, [appr.id]: e.target.value }))
+                          }
+                        />
+                        <div className="approval-actions">
+                          <button
+                            type="button"
+                            className="btn-approve"
+                            disabled={busyId === appr.id}
+                            onClick={() => handleDecision(appr.id, 'approve')}
+                          >
+                            <Check size={16} /> Approve
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-revise"
+                            disabled={busyId === appr.id}
+                            onClick={() => handleDecision(appr.id, 'revise')}
+                          >
+                            <RotateCcw size={15} /> Revise
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )
+            ) : (
+              <ul className="feed-list">
+                {state.activity.map((evt) => (
+                  <li key={evt.id} className={`feed-item feed-${evt.type}`}>
+                    <div className="feed-top">
+                      <strong>{evt.agentName}</strong>
+                      <time>
+                        {new Date(evt.timestamp).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </time>
+                    </div>
+                    <p>{evt.message}</p>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        {/* ==================== 2. STUDIO TAB (IDE + PREVIEW + DIFFS + TERMINAL + PR) ==================== */}
+        {activeTab === 'studio' && (
+          <div className="tab-pane vault-pane">
+            {activeProject && (
+              <div className="vault-header">
+                <div className="vault-title-block">
+                  <span className="eyebrow">
+                    {state.executionTarget.mode === 'ssh' ? 'SSH REMOTE WORKSPACE' : 'LOCAL WORKSPACE'}
+                  </span>
+                  <h3 className="vault-title">{activeProject.title}</h3>
+                </div>
+                <div className="vault-header-actions">
+                  {workspace?.lastTestRun && (
+                    <button
+                      type="button"
+                      className={`qa-pill ${workspace.lastTestRun.passed ? 'qa-pill-pass' : 'qa-pill-fail'}`}
+                      onClick={() => setStudioSub('terminal')}
+                    >
+                      {workspace.lastTestRun.passed ? (
+                        <CheckCircle2 size={13} />
+                      ) : (
+                        <XCircle size={13} />
+                      )}
+                      <span>
+                        {workspace.lastTestRun.passedChecks}/{workspace.lastTestRun.totalChecks}
+                      </span>
+                    </button>
+                  )}
+                  {workspaceFiles.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn-secondary-sm"
+                      disabled={pushingPr}
+                      onClick={handlePushPr}
+                      title="Open GitHub Pull Request (or Dry-Run Preview)"
+                    >
+                      <GitPullRequest size={14} /> {pushingPr ? 'PR...' : 'GitHub PR'}
+                    </button>
+                  )}
+                  {(workspaceFiles.length > 0 || projectArtifacts.length > 0) && (
+                    <a
+                      className="btn-secondary-sm"
+                      href={`/api/projects/${activeProject.id}/zip`}
+                      download
+                    >
+                      <Download size={14} /> ZIP
+                    </a>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {workspaceFiles.length === 0 && projectArtifacts.length === 0 ? (
+              <div className="empty-state">
+                <Code2 size={28} className="empty-icon" />
+                <h3>Studio IDE is Ready</h3>
+                <p>
+                  Launch a project to get a live multi-file codebase (`index.html`, `styles.css`,
+                  `core.mjs`, `app.js`, `tests/app.test.mjs`), Live Preview, Code Editor, Diffs, and
+                  GitHub PR push.
+                </p>
+              </div>
+            ) : (
+              <div className="artifact-viewer">
+                <div className="viewer-toolbar">
+                  <div className="subview-switch">
+                    <button
+                      type="button"
+                      className={`sub-btn ${studioSub === 'preview' ? 'active' : ''}`}
+                      onClick={() => setStudioSub('preview')}
+                    >
+                      <Play size={13} /> Preview
+                    </button>
+                    <button
+                      type="button"
+                      className={`sub-btn ${studioSub === 'editor' ? 'active' : ''}`}
+                      onClick={() => setStudioSub('editor')}
+                    >
+                      <Code2 size={13} /> Editor ({workspaceFiles.length})
+                    </button>
+                    <button
+                      type="button"
+                      className={`sub-btn ${studioSub === 'diffs' ? 'active' : ''}`}
+                      onClick={() => setStudioSub('diffs')}
+                    >
+                      <FileDiff size={13} /> Diffs ({workspaceDiffs.length})
+                    </button>
+                    <button
+                      type="button"
+                      className={`sub-btn ${studioSub === 'terminal' ? 'active' : ''}`}
+                      onClick={() => setStudioSub('terminal')}
+                    >
+                      <Terminal size={13} /> QA
+                    </button>
+                    <button
+                      type="button"
+                      className={`sub-btn ${studioSub === 'docs' ? 'active' : ''}`}
+                      onClick={() => setStudioSub('docs')}
+                    >
+                      <FileText size={13} /> Docs
+                    </button>
+                  </div>
+                </div>
+
+                {studioSub === 'preview' &&
+                  (previewHtml ? (
+                    <div className="preview-frame-wrap">
+                      <iframe
+                        key={previewHtml.length}
+                        title="Workspace Live App Preview"
+                        srcDoc={previewHtml}
+                        sandbox="allow-scripts"
+                        className="preview-iframe"
+                      />
+                    </div>
+                  ) : (
+                    <div className="studio-placeholder">
+                      Approve the Plan in Inbox so Dev can write the multi-file codebase!
+                    </div>
+                  ))}
+
+                {studioSub === 'editor' &&
+                  (workspaceFiles.length > 0 ? (
+                    <div className="code-explorer">
+                      <div className="file-tabs">
+                        {workspaceFiles.map((f) => (
+                          <button
+                            key={f.path}
+                            type="button"
+                            className={`file-tab ${selectedFilePath === f.path ? 'active' : ''}`}
+                            onClick={() => handleSelectFile(f.path)}
+                          >
+                            {f.path}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="editor-actions-bar">
+                        <span className="editor-path">
+                          {selectedFilePath}
+                          {isDirty ? ' · Unsaved' : ' · Synced'}
+                        </span>
+                        <div className="editor-btns">
+                          <button
+                            type="button"
+                            className="btn-secondary-sm"
+                            disabled={savingFile || !isDirty}
+                            onClick={() => handleSaveFile(false)}
+                          >
+                            <Save size={13} /> Save
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-primary-sm"
+                            disabled={savingFile || runningTests}
+                            onClick={() => handleSaveFile(true)}
+                          >
+                            <FlaskConical size={13} /> {runningTests ? 'Testing...' : 'Save & QA'}
+                          </button>
+                        </div>
+                      </div>
+                      <textarea
+                        aria-label={`Edit ${selectedFilePath}`}
+                        className="code-editor-area"
+                        spellCheck={false}
+                        value={draftContent}
+                        onChange={(e) => {
+                          setDraftContent(e.target.value);
+                          setIsDirty(true);
+                        }}
+                      />
+                    </div>
+                  ) : (
+                    <div className="studio-placeholder">
+                      Files appear here as soon as Dev writes to the workspace.
+                    </div>
+                  ))}
+
+                {studioSub === 'diffs' &&
+                  (workspaceDiffs.length > 0 ? (
+                    <div className="diff-stream">
+                      {workspaceDiffs.map((diff, idx) => (
+                        <div key={`${diff.path}-${idx}`} className="diff-card">
+                          <div className="diff-head">
+                            <strong>{diff.path}</strong>
+                            <span className="diff-meta">
+                              by {diff.author} · <em className="d-add">+{diff.added}</em>{' '}
+                              <em className="d-del">-{diff.removed}</em>
+                            </span>
+                          </div>
+                          <div className="diff-lines">
+                            {diff.lines.map((line, lIdx) => (
+                              <div key={lIdx} className={`diff-line diff-${line.type}`}>
+                                <span className="diff-gutter">
+                                  {line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' '}
+                                </span>
+                                <span>{line.text}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="studio-placeholder">No diffs recorded yet.</div>
+                  ))}
+
+                {studioSub === 'terminal' && (
+                  <div className="studio-terminal-pane">
+                    <div className="terminal-topbar-inline">
+                      <span className="terminal-status-line">
+                        {workspace?.lastTestRun ? (
+                          workspace.lastTestRun.passed ? (
+                            <span className="term-pass-txt">
+                              PASS · {workspace.lastTestRun.passedChecks}/
+                              {workspace.lastTestRun.totalChecks} green
+                            </span>
+                          ) : (
+                            <span className="term-fail-txt">
+                              FAIL · {workspace.lastTestRun.failedChecks} failed
+                            </span>
+                          )
+                        ) : (
+                          'Runner Idle'
+                        )}
+                      </span>
+                      {activeProject && workspaceFiles.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn-primary-sm"
+                          disabled={runningTests}
+                          onClick={handleRunTestsOnly}
+                        >
+                          <FlaskConical size={13} /> {runningTests ? 'Running...' : 'Run QA Suite'}
+                        </button>
+                      )}
+                    </div>
+                    <div className="terminal-console">
+                      {projectTerminalLogs.length === 0 ? (
+                        <div className="studio-placeholder">
+                          Workspace writes, syntax checks, and unit tests stream here.
+                        </div>
+                      ) : (
+                        projectTerminalLogs.map((log) => (
+                          <div key={log.id} className={`term-entry term-${log.status}`}>
+                            <div className="term-cmd-row">
+                              <span className="term-agent">[{log.agentName}]</span>
+                              <code className="term-cmd">$ {log.command}</code>
+                              <span className={`term-badge badge-${log.status}`}>
+                                {log.status.toUpperCase()}
+                                {typeof log.durationMs === 'number' ? ` · ${log.durationMs}ms` : ''}
+                              </span>
+                            </div>
+                            <pre className="term-output">{log.output}</pre>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {studioSub === 'docs' && (
+                  <div className="docs-view">
+                    <div className="artifact-chips docs-chips">
+                      {projectArtifacts.map((art) => (
+                        <button
+                          key={art.id}
+                          type="button"
+                          className={`artifact-chip ${currentArtifact?.id === art.id ? 'active' : ''}`}
+                          onClick={() => setSelectedArtifactId(art.id)}
+                        >
+                          <span>{art.title}</span>
+                          <small>v{art.version}</small>
+                        </button>
+                      ))}
+                    </div>
+                    {currentArtifact && <pre className="doc-viewer">{currentArtifact.content}</pre>}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ==================== 3. SPRINT TAB (BOARD + TEAM + PLAYBOOK) ==================== */}
+        {activeTab === 'sprint' && (
+          <div className="tab-pane">
+            <div className="segmented-3">
+              <button
+                type="button"
+                className={`seg-btn ${sprintSub === 'board' ? 'active' : ''}`}
+                onClick={() => setSprintSub('board')}
+              >
+                Board
+              </button>
+              <button
+                type="button"
+                className={`seg-btn ${sprintSub === 'team' ? 'active' : ''}`}
+                onClick={() => setSprintSub('team')}
+              >
+                Team ({state.agents.length})
+              </button>
+              <button
+                type="button"
+                className={`seg-btn ${sprintSub === 'playbook' ? 'active' : ''}`}
+                onClick={() => setSprintSub('playbook')}
+              >
+                Playbook ({state.playbook.length})
+              </button>
+            </div>
+
+            {sprintSub === 'board' && (
+              <>
+                {activeProject && projectTasks.length > 0 && (
+                  <div className="sprint-sync-bar">
+                    <span className="eyebrow">
+                      {projectTasks.filter((t) => t.status === 'completed').length}/
+                      {projectTasks.length} STAGES DONE
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-secondary-sm"
+                      disabled={syncingPm}
+                      onClick={handleSyncPm}
+                    >
+                      <RefreshCw size={13} /> {syncingPm ? 'Syncing...' : 'Sync ClickUp / Trello / Linear'}
+                    </button>
+                  </div>
+                )}
+                {projectTasks.length === 0 ? (
+                  <div className="empty-state">
+                    <Kanban size={26} className="empty-icon" />
+                    <h3>No Active Sprint</h3>
+                    <p>Command your team below to spawn a structured multi-stage sprint.</p>
+                  </div>
+                ) : (
+                  <div className="kanban-list">
+                    {projectTasks.map((task) => {
+                      const agent = state.agents.find((a) => a.id === task.assigneeId);
+                      return (
+                        <div key={task.id} className={`kanban-row status-${task.status}`}>
+                          <div className="kanban-stage">0{task.stageIndex + 1}</div>
+                          <div className="kanban-info">
+                            <h4>{task.title}</h4>
+                            <p>{task.description}</p>
+                            <div className="kanban-footer">
+                              <button
+                                type="button"
+                                className="link-inline"
+                                onClick={() => agent && onSelectAgent(agent.id)}
+                              >
+                                {agent?.name ?? 'Unassigned'} · {agent?.role}
+                              </button>
+                              <span className={`status-tag tag-${task.status}`}>
+                                {task.status.replace(/_/g, ' ')}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            )}
+
+            {sprintSub === 'team' && (
+              <div className="team-tab-list">
+                <div className="sprint-sync-bar">
+                  <span className="eyebrow">{state.agents.length}/6 DESKS FILLED</span>
+                  <button type="button" className="btn-primary-sm" onClick={onOpenHire}>
+                    <UserPlus size={14} /> Hire AI Bot
+                  </button>
+                </div>
+                {state.agents.map((a) => (
+                  <button
+                    key={a.id}
+                    type="button"
+                    className="team-row-card"
+                    onClick={() => onSelectAgent(a.id)}
+                  >
+                    <span
+                      className="avatar-dot"
+                      style={{ background: a.avatar.shirt, borderColor: a.avatar.accent }}
+                    />
+                    <div className="team-row-info">
+                      <strong>{a.name}</strong>
+                      <span>
+                        {a.role} · {a.modelTier.toUpperCase()}
+                      </span>
+                    </div>
+                    <span className="status-tag">{a.status.replace('_', ' ')}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {sprintSub === 'playbook' && (
+              <>
+                <p className="playbook-intro">
+                  <BookOpen size={13} /> Every revision note you give is saved here automatically so
+                  the whole team gets smarter on future projects.
+                </p>
+                <form className="playbook-form" onSubmit={handleAddRule}>
+                  <input
+                    type="text"
+                    className="text-input"
+                    placeholder="Add a company rule..."
+                    value={newRule}
+                    onChange={(e) => setNewRule(e.target.value)}
+                  />
+                  <button type="submit" className="btn-primary-sm">
+                    <Plus size={15} /> Add
+                  </button>
+                </form>
+                <ul className="playbook-list">
+                  {state.playbook.map((rule) => (
+                    <li key={rule.id} className="playbook-item">
+                      <div>
+                        <span className="rule-source">{rule.source.replace('_', ' ')}</span>
+                        <p>{rule.rule}</p>
+                      </div>
+                      <button
+                        type="button"
+                        className="icon-btn-muted"
+                        title="Delete rule"
+                        onClick={() => onDeletePlaybookRule(rule.id)}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* ==================== 4. CONNECT TAB (MOBILE RUNTIME + AI BRAIN + LOCAL/SSH + INTEGRATIONS HUB) ==================== */}
+        {activeTab === 'connect' && (
+          <ConnectPanel
+            state={state}
+            runtimeMode={runtimeMode}
+            serverUrl={serverUrl}
+            onChangeServerUrl={onChangeServerUrl}
+            onOpenAiSettings={onOpenAiSettings}
+            onTestAi={onTestAi}
+            onUpdateExecution={onUpdateExecution}
+            onTestExecution={onTestExecution}
+            onUpdateIntegration={onUpdateIntegration}
+            onTestIntegration={onTestIntegration}
+          />
+        )}
+      </div>
+    </section>
+  );
+};
