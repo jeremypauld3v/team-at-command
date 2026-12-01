@@ -18,6 +18,7 @@ import type {
   ProjectRecord,
   ProjectTask,
   ProviderKeyStatus,
+  ReasoningEffort,
   ZoneId,
 } from '../../shared/types';
 import { AI_PROVIDERS } from '../../shared/aiProviders';
@@ -498,10 +499,26 @@ function parseMultiFileCodeResponse(text: string): { summary: string; files: Cod
 
 const GEMINI_MOBILE_FALLBACKS = [
   'gemini-4-hydrogen',
+  'gemini-4-neon',
+  'gemini-4-carbon',
+  'gemini-4-argon',
   'gemini-3.8-flash',
   'gemini-3.5-flash',
-  'gemini-4-neon',
 ];
+
+function buildMobileGeminiThinkingConfig(
+  model: string,
+  effort?: ReasoningEffort
+): Record<string, unknown> | undefined {
+  if (!effort || effort === 'auto') return undefined;
+  if (/gemini-(3|4)/i.test(model)) {
+    return { thinkingLevel: effort.toUpperCase() };
+  }
+  if (/gemini-2\.5/i.test(model)) {
+    return { thinkingBudget: effort === 'low' ? 1024 : effort === 'medium' ? 4096 : 12288 };
+  }
+  return undefined;
+}
 
 async function callDirectAiProvider(params: {
   provider: AiProviderId;
@@ -511,25 +528,45 @@ async function callDirectAiProvider(params: {
   systemPrompt: string;
   userPrompt: string;
   maxTokens?: number;
+  reasoningEffort?: ReasoningEffort;
 }): Promise<{ text: string; tokens: number; costUsd: number; modelUsed: string }> {
   const spec = AI_PROVIDERS[params.provider];
   if (spec.needsApiKey && !params.apiKey.trim()) {
     throw new Error(`No API key set for ${spec.label}. Open AI & Keys to paste your key.`);
   }
   const base = (params.customBaseUrl || spec.defaultBaseUrl).replace(/\/+$/, '');
-  const maxTokens = params.maxTokens ?? 2048;
+  const effort = params.reasoningEffort && params.reasoningEffort !== 'auto' ? params.reasoningEffort : undefined;
+  const baseMax = params.maxTokens ?? 2048;
+  const maxTokens = effort === 'high' ? Math.max(baseMax, 8192) : baseMax;
 
   if (params.provider === 'gemini') {
     const url = `${base}/v1beta/models/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(params.apiKey.trim())}`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: params.systemPrompt }] },
-        contents: [{ role: 'user', parts: [{ text: params.userPrompt }] }],
-        generationConfig: { temperature: 0.4, maxOutputTokens: maxTokens },
-      }),
-    });
+    const thinkingConfig = buildMobileGeminiThinkingConfig(params.model, effort);
+
+    const postGemini = async (withThinking: boolean) => {
+      const generationConfig: Record<string, unknown> = {
+        temperature: 0.4,
+        maxOutputTokens: maxTokens,
+      };
+      if (withThinking && thinkingConfig) {
+        generationConfig.thinkingConfig = thinkingConfig;
+      }
+      return fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: params.systemPrompt }] },
+          contents: [{ role: 'user', parts: [{ text: params.userPrompt }] }],
+          generationConfig,
+        }),
+      });
+    };
+
+    let res = await postGemini(Boolean(thinkingConfig));
+    if (!res.ok && res.status === 400 && thinkingConfig) {
+      res = await postGemini(false);
+    }
+
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error?.message || `Gemini HTTP ${res.status}`);
     const cand = data?.candidates?.[0];
@@ -548,24 +585,42 @@ async function callDirectAiProvider(params: {
   }
 
   if (params.provider === 'anthropic') {
-    const res = await fetch(`${base}/messages`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': params.apiKey.trim(),
-        'anthropic-version': '2023-06-01',
-        'anthropic-dangerous-direct-browser-access': 'true',
-      },
-      body: JSON.stringify({
+    const supportsThinking = Boolean(
+      effort && /claude-(3-7|sonnet-4|opus-4|haiku-4)/i.test(params.model)
+    );
+    const budgetTokens = effort === 'low' ? 1024 : effort === 'medium' ? 4096 : 10240;
+
+    const postAnthropic = async (useThinking: boolean) => {
+      const body: Record<string, unknown> = {
         model: params.model,
-        max_tokens: maxTokens,
+        max_tokens: useThinking ? Math.max(maxTokens, budgetTokens + 2048) : maxTokens,
         system: params.systemPrompt,
         messages: [{ role: 'user', content: params.userPrompt }],
-      }),
-    });
+      };
+      if (useThinking) {
+        body.thinking = { type: 'enabled', budget_tokens: budgetTokens };
+      }
+      return fetch(`${base}/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': params.apiKey.trim(),
+          'anthropic-version': '2023-06-01',
+          'anthropic-dangerous-direct-browser-access': 'true',
+        },
+        body: JSON.stringify(body),
+      });
+    };
+
+    let res = await postAnthropic(supportsThinking);
+    if (!res.ok && res.status === 400 && supportsThinking) {
+      res = await postAnthropic(false);
+    }
+
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error?.message || `Anthropic HTTP ${res.status}`);
     const text = (data?.content ?? [])
+      .filter((c: { type?: string }) => !c.type || c.type === 'text')
       .map((c: { text?: string }) => c.text || '')
       .join('')
       .trim();
@@ -583,10 +638,9 @@ async function callDirectAiProvider(params: {
     headers['HTTP-Referer'] = 'https://teamatcommand.app';
     headers['X-Title'] = 'TeamAtCommand Mobile';
   }
-  const res = await fetch(`${base}/chat/completions`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
+
+  const postOpenAiCompat = async (includeEffort: boolean) => {
+    const body: Record<string, unknown> = {
       model: params.model,
       max_tokens: maxTokens,
       temperature: 0.4,
@@ -594,8 +648,26 @@ async function callDirectAiProvider(params: {
         { role: 'system', content: params.systemPrompt },
         { role: 'user', content: params.userPrompt },
       ],
-    }),
-  });
+    };
+    if (includeEffort && effort) {
+      if (params.provider === 'openrouter') {
+        body.reasoning = { effort };
+      } else if (/(^o[134]|gpt-5|reasoner|r1|qwq|qwen3|gpt-oss)/i.test(params.model)) {
+        body.reasoning_effort = effort;
+      }
+    }
+    return fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+  };
+
+  let res = await postOpenAiCompat(Boolean(effort));
+  if (!res.ok && res.status === 400 && effort) {
+    res = await postOpenAiCompat(false);
+  }
+
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data?.error?.message || `${spec.label} HTTP ${res.status}`);
   const text = String(data?.choices?.[0]?.message?.content ?? '').trim();
@@ -614,6 +686,7 @@ async function callDirectAiWithFallback(params: {
   systemPrompt: string;
   userPrompt: string;
   maxTokens?: number;
+  reasoningEffort?: ReasoningEffort;
 }): Promise<{ text: string; tokens: number; costUsd: number; modelUsed: string }> {
   const candidates =
     params.provider === 'gemini'
@@ -669,7 +742,15 @@ class MobileLocalEngine {
   }
 
   private normalizeColdSnapshot(snap: CompanyStateSnapshot): CompanyStateSnapshot {
-    if (snap.settings) snap.settings.mode = 'live';
+    if (snap.settings) {
+      snap.settings.mode = 'live';
+      if (
+        !snap.settings.reasoningEffort ||
+        !['auto', 'low', 'medium', 'high'].includes(snap.settings.reasoningEffort)
+      ) {
+        snap.settings.reasoningEffort = 'auto';
+      }
+    }
     if (!snap.workspaces) snap.workspaces = {};
     if (!snap.terminalLogs) snap.terminalLogs = [];
     if (!snap.integrationLogs) snap.integrationLogs = [];
@@ -840,6 +921,7 @@ class MobileLocalEngine {
         providerKeys: buildProviderKeyStatuses(this.secrets.aiKeys),
         fastModel: AI_PROVIDERS.gemini.defaultFastModel,
         proModel: AI_PROVIDERS.gemini.defaultProModel,
+        reasoningEffort: 'auto',
         budgetCapUsd: 2.0,
         maxLoopTurns: 2,
         requirePlanApproval: true,
@@ -1210,6 +1292,7 @@ class MobileLocalEngine {
     clearApiKey?: boolean;
     fastModel?: string;
     proModel?: string;
+    reasoningEffort?: ReasoningEffort;
     budgetCapUsd?: number;
     maxLoopTurns?: number;
     requirePlanApproval?: boolean;
@@ -1231,6 +1314,12 @@ class MobileLocalEngine {
     if (typeof patch.customBaseUrl === 'string') s.customBaseUrl = patch.customBaseUrl.trim();
     if (patch.fastModel) s.fastModel = patch.fastModel.trim();
     if (patch.proModel) s.proModel = patch.proModel.trim();
+    if (
+      patch.reasoningEffort &&
+      ['auto', 'low', 'medium', 'high'].includes(patch.reasoningEffort)
+    ) {
+      s.reasoningEffort = patch.reasoningEffort;
+    }
     if (typeof patch.budgetCapUsd === 'number' && Number.isFinite(patch.budgetCapUsd)) {
       s.budgetCapUsd = Math.max(0, patch.budgetCapUsd);
     }
@@ -1264,6 +1353,7 @@ class MobileLocalEngine {
         systemPrompt: 'Connectivity test.',
         userPrompt: 'Reply ONLY with READY.',
         maxTokens: 1024,
+        reasoningEffort: 'low',
       });
       if (override?.apiKey?.trim()) {
         this.secrets.aiKeys[prov] = override.apiKey.trim();
@@ -1467,6 +1557,7 @@ class MobileLocalEngine {
         systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}\nOutput updated multi-file code using fenced blocks with file:<path> headers:\n\`\`\`file:index.html\n...\n\`\`\`\n\`\`\`file:styles.css\n...\n\`\`\`\n\`\`\`file:core.mjs\n...\n\`\`\`\n\`\`\`file:app.js\n...\n\`\`\`\n\`\`\`file:tests/app.test.mjs\n...\n\`\`\``,
         userPrompt: `Project Goal: ${proj.goal}\nBOSS FOLLOW-UP REQUEST: ${instruction}${existingFilesBlock}\nApply the follow-up cleanly to the existing app. Output full updated contents for every file you modify or add.`,
         maxTokens: 12288,
+        reasoningEffort: this.state.settings.reasoningEffort,
       });
 
       if (!this.isCurrentProjectRun(projectId, myRun)) return;
@@ -1821,6 +1912,7 @@ class MobileLocalEngine {
         systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}\nOutput complete working multi-file code using fenced blocks with file:<path> headers:\n\`\`\`file:index.html\n...\n\`\`\`\n\`\`\`file:styles.css\n...\n\`\`\`\n\`\`\`file:core.mjs\n...\n\`\`\`\n\`\`\`file:app.js\n...\n\`\`\`\n\`\`\`file:tests/app.test.mjs\n...\n\`\`\``,
         userPrompt: `Project Goal: ${proj.goal}\nStage: ${stage.title}${priorContext}${revisionNote ? `\nBoss Revision Feedback: ${revisionNote}` : ''}\nBuild a complete, working, mobile-first interactive web app where index.html links styles.css and app.js, core.mjs exports pure testable functions, and tests/app.test.mjs verifies core.mjs with simple if/throw assertions (no external imports other than ../core.mjs).`,
         maxTokens: 12288,
+        reasoningEffort: this.state.settings.reasoningEffort,
       });
       const parsed = parseMultiFileCodeResponse(res.text);
       const previewHtml = buildPreviewHtml(parsed.files);
@@ -1848,6 +1940,7 @@ class MobileLocalEngine {
       systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}`,
       userPrompt: `Project Goal: ${proj.goal}\nStage: ${stage.title} — ${stage.description}${priorContext}${qaContext}${revisionNote ? `\nBoss Revision Request: ${revisionNote}` : ''}\nProduce a crisp, structured markdown deliverable (max ~350 words).`,
       maxTokens: 6144,
+      reasoningEffort: this.state.settings.reasoningEffort,
     });
     return { markdown: res.text, previewHtml: null, tokens: res.tokens, costUsd: res.costUsd };
   }
@@ -2046,6 +2139,7 @@ class MobileLocalEngine {
       systemPrompt: `${ag.systemPrompt} Reply concisely as ${ag.name} (${ag.role}) speaking directly to your CEO.`,
       userPrompt: message,
       maxTokens: 2048,
+      reasoningEffort: this.state.settings.reasoningEffort,
     });
     const reply = res.text;
     ag.tokensUsed += res.tokens;
@@ -2315,6 +2409,7 @@ class MobileLocalEngine {
             systemPrompt: `${a.systemPrompt} Reply in 1-2 crisp sentences during a quick team standup.`,
             userPrompt: `Boss standup directive: "${dir}". What is your concrete action plan from ${a.department}?`,
             maxTokens: 1536,
+            reasoningEffort: this.state.settings.reasoningEffort,
           });
           a.tokensUsed += res.tokens;
           a.estimatedCostUsd += res.costUsd;

@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Code2,
+  Copy,
   Download,
   ExternalLink,
   FileDiff,
@@ -36,6 +37,7 @@ import type {
 } from '../../../shared/types';
 import JSZip from 'jszip';
 import { ConnectPanel } from './ConnectPanel';
+import { MarkdownView } from './MarkdownView';
 import { getSavedServerUrl, type RuntimeConnectionMode } from '../api';
 
 export type PanelTab = 'inbox' | 'studio' | 'sprint' | 'connect';
@@ -106,6 +108,8 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
   const [studioSub, setStudioSub] = useState<'preview' | 'editor' | 'diffs' | 'terminal' | 'docs'>('preview');
   const [sprintSub, setSprintSub] = useState<'board' | 'team' | 'playbook'>('board');
   const [fullscreenPreview, setFullscreenPreview] = useState(false);
+  const [docRawMode, setDocRawMode] = useState(false);
+  const [copiedDoc, setCopiedDoc] = useState(false);
 
   const [revisionNotes, setRevisionNotes] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -355,7 +359,11 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
                           </button>
                         </div>
                         <h4>{appr.title}</h4>
-                        <p className="approval-summary">{appr.summary}</p>
+                        <MarkdownView
+                          content={appr.summary}
+                          variant="compact"
+                          className="approval-summary"
+                        />
                         <div className="approval-links">
                           {linkedArt && (
                             <button
@@ -766,7 +774,55 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
                         </button>
                       ))}
                     </div>
-                    {currentArtifact && <pre className="doc-viewer">{currentArtifact.content}</pre>}
+                    {currentArtifact && (
+                      <>
+                        <div className="docs-toolbar">
+                          <span className="eyebrow">MARKDOWN DOC · V{currentArtifact.version}</span>
+                          <div className="docs-toolbar-actions">
+                            <div className="cmd-mode-switch" role="group" aria-label="Document View Mode">
+                              <button
+                                type="button"
+                                className={`cmd-mode-btn ${!docRawMode ? 'active' : ''}`}
+                                onClick={() => setDocRawMode(false)}
+                              >
+                                Rendered
+                              </button>
+                              <button
+                                type="button"
+                                className={`cmd-mode-btn ${docRawMode ? 'active' : ''}`}
+                                onClick={() => setDocRawMode(true)}
+                              >
+                                Raw
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn-secondary-sm"
+                              style={{ padding: '4px 8px', fontSize: '0.7rem' }}
+                              onClick={async () => {
+                                try {
+                                  await navigator.clipboard.writeText(currentArtifact.content);
+                                  setCopiedDoc(true);
+                                  window.setTimeout(() => setCopiedDoc(false), 1600);
+                                } catch {
+                                  // ignore
+                                }
+                              }}
+                            >
+                              {copiedDoc ? <Check size={12} /> : <Copy size={12} />}
+                              <span>{copiedDoc ? 'Copied' : 'Copy'}</span>
+                            </button>
+                          </div>
+                        </div>
+                        {docRawMode ? (
+                          <pre className="doc-viewer doc-raw-viewer">{currentArtifact.content}</pre>
+                        ) : (
+                          <div className="doc-viewer doc-md-viewer">
+                            <MarkdownView content={currentArtifact.content} variant="doc" />
+                          </div>
+                        )}
+                      </>
+                    )}
                   </div>
                 )}
               </div>

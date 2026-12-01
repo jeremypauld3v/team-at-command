@@ -6,6 +6,7 @@ import type {
   CodeFile,
   PlaybookRule,
   ProjectTask,
+  ReasoningEffort,
 } from '../../../shared/types.js';
 import { AI_PROVIDERS } from '../../../shared/aiProviders.js';
 import { estimateTokenCost, type TokenUsage } from './Guardrails.js';
@@ -26,6 +27,7 @@ export interface RunAgentInput {
   apiKey: string;
   baseUrl?: string;
   preferredModel: string;
+  reasoningEffort?: ReasoningEffort;
 }
 
 export interface RunAgentOutput {
@@ -39,9 +41,11 @@ export interface RunAgentOutput {
 
 const GEMINI_FALLBACK_MODELS = [
   'gemini-4-hydrogen',
-  'gemini-3.5-flash',
-  'gemini-3.5-flash-lite',
   'gemini-4-neon',
+  'gemini-4-carbon',
+  'gemini-4-argon',
+  'gemini-3.8-flash',
+  'gemini-3.5-flash',
 ];
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -108,6 +112,7 @@ export interface ProviderCallParams {
   temperature: number;
   maxOutputTokens: number;
   timeoutMs: number;
+  reasoningEffort?: ReasoningEffort;
 }
 
 export interface ProviderCallResult {
@@ -117,11 +122,22 @@ export interface ProviderCallResult {
   modelUsed: string;
 }
 
+function buildGeminiThinkingConfig(model: string, effort?: ReasoningEffort): Record<string, unknown> | undefined {
+  if (!effort || effort === 'auto') return undefined;
+  if (/gemini-(3|4)/i.test(model)) {
+    return { thinkingLevel: effort.toUpperCase() };
+  }
+  if (/gemini-2\.5/i.test(model)) {
+    return { thinkingBudget: effort === 'low' ? 1024 : effort === 'medium' ? 4096 : 12288 };
+  }
+  return undefined;
+}
+
 /**
  * Unified multi-AI completion adapter supporting:
- * - Google Gemini (@google/genai)
- * - Anthropic Claude (Messages REST API)
- * - OpenAI, OpenRouter, DeepSeek, & Local Ollama / LM Studio (OpenAI Chat Completions API)
+ * - Google Gemini (@google/genai) with native thinkingLevel / thinkingBudget
+ * - Anthropic Claude (Messages REST API) with extended thinking
+ * - OpenAI, OpenRouter, DeepSeek, & Local Ollama / LM Studio with reasoning_effort / reasoning
  */
 export async function callAiProvider(
   params: ProviderCallParams,
@@ -129,23 +145,46 @@ export async function callAiProvider(
 ): Promise<ProviderCallResult> {
   const spec = AI_PROVIDERS[params.provider];
   const baseUrl = (params.baseUrl?.trim() || spec.defaultBaseUrl).replace(/\/+$/, '');
+  const effort = params.reasoningEffort && params.reasoningEffort !== 'auto' ? params.reasoningEffort : undefined;
+  const effectiveMaxTokens =
+    effort === 'high' ? Math.max(params.maxOutputTokens, 8192) : params.maxOutputTokens;
 
   // 1. GOOGLE GEMINI
   if (params.provider === 'gemini') {
     const ai = new GoogleGenAI({ apiKey: params.apiKey.trim() });
-    const response = await withTimeout(
-      ai.models.generateContent({
-        model: params.model,
-        contents: params.prompt,
-        config: {
-          systemInstruction: params.systemInstruction,
-          temperature: params.temperature,
-          maxOutputTokens: params.maxOutputTokens,
-        },
-      }),
-      params.timeoutMs,
-      `Gemini (${params.model})`
-    );
+    const thinkingConfig = buildGeminiThinkingConfig(params.model, effort);
+    const callGemini = async (withThinking: boolean) => {
+      const cfg: Record<string, unknown> = {
+        systemInstruction: params.systemInstruction,
+        temperature: params.temperature,
+        maxOutputTokens: effectiveMaxTokens,
+      };
+      if (withThinking && thinkingConfig) {
+        cfg.thinkingConfig = thinkingConfig;
+      }
+      return withTimeout(
+        ai.models.generateContent({
+          model: params.model,
+          contents: params.prompt,
+          config: cfg,
+        }),
+        params.timeoutMs,
+        `Gemini (${params.model})`
+      );
+    };
+
+    let response;
+    try {
+      response = await callGemini(Boolean(thinkingConfig));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (thinkingConfig && /thinking|invalid_argument|400/i.test(msg)) {
+        response = await callGemini(false);
+      } else {
+        throw err;
+      }
+    }
+
     const text = response.text?.trim() || '';
     if (!text) throw new Error(`Empty response from Gemini model ${params.model}`);
     return {
@@ -160,25 +199,41 @@ export async function callAiProvider(
 
   // 2. ANTHROPIC CLAUDE MESSAGES API
   if (params.provider === 'anthropic') {
-    const res = await withTimeout(
-      fetchImpl(`${baseUrl}/messages`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': params.apiKey.trim(),
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify({
-          model: params.model,
-          max_tokens: params.maxOutputTokens,
-          temperature: params.temperature,
-          system: params.systemInstruction,
-          messages: [{ role: 'user', content: params.prompt }],
+    const supportsThinking = Boolean(effort && /claude-(3-7|sonnet-4|opus-4|haiku-4)/i.test(params.model));
+    const budgetTokens = effort === 'low' ? 1024 : effort === 'medium' ? 4096 : 10240;
+
+    const sendAnthropic = async (useThinking: boolean) => {
+      const body: Record<string, unknown> = {
+        model: params.model,
+        max_tokens: useThinking ? Math.max(effectiveMaxTokens, budgetTokens + 2048) : effectiveMaxTokens,
+        system: params.systemInstruction,
+        messages: [{ role: 'user', content: params.prompt }],
+      };
+      if (useThinking) {
+        body.thinking = { type: 'enabled', budget_tokens: budgetTokens };
+      } else {
+        body.temperature = params.temperature;
+      }
+      return withTimeout(
+        fetchImpl(`${baseUrl}/messages`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': params.apiKey.trim(),
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify(body),
         }),
-      }),
-      params.timeoutMs,
-      `Anthropic (${params.model})`
-    );
+        params.timeoutMs,
+        `Anthropic (${params.model})`
+      );
+    };
+
+    let res = await sendAnthropic(supportsThinking);
+    if (!res.ok && res.status === 400 && supportsThinking) {
+      res = await sendAnthropic(false);
+    }
+
     const data = (await res.json().catch(() => ({}))) as {
       content?: Array<{ type?: string; text?: string }>;
       usage?: { input_tokens?: number; output_tokens?: number };
@@ -212,23 +267,38 @@ export async function callAiProvider(
     headers['X-Title'] = 'TeamAtCommand (TAC)';
   }
 
-  const res = await withTimeout(
-    fetchImpl(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        model: params.model,
-        temperature: params.temperature,
-        max_tokens: params.maxOutputTokens,
-        messages: [
-          { role: 'system', content: params.systemInstruction },
-          { role: 'user', content: params.prompt },
-        ],
+  const sendOpenAiCompat = async (includeEffort: boolean) => {
+    const body: Record<string, unknown> = {
+      model: params.model,
+      temperature: params.temperature,
+      max_tokens: effectiveMaxTokens,
+      messages: [
+        { role: 'system', content: params.systemInstruction },
+        { role: 'user', content: params.prompt },
+      ],
+    };
+    if (includeEffort && effort) {
+      if (params.provider === 'openrouter') {
+        body.reasoning = { effort };
+      } else if (/(^o[134]|gpt-5|reasoner|r1|qwq|qwen3|gpt-oss)/i.test(params.model)) {
+        body.reasoning_effort = effort;
+      }
+    }
+    return withTimeout(
+      fetchImpl(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
       }),
-    }),
-    params.timeoutMs,
-    `${spec.label} (${params.model})`
-  );
+      params.timeoutMs,
+      `${spec.label} (${params.model})`
+    );
+  };
+
+  let res = await sendOpenAiCompat(Boolean(effort));
+  if (!res.ok && res.status === 400 && effort) {
+    res = await sendOpenAiCompat(false);
+  }
 
   const data = (await res.json().catch(() => ({}))) as {
     choices?: Array<{ message?: { content?: string } }>;
@@ -336,6 +406,7 @@ export class AgentRunner {
             temperature: input.artifactType === 'code-bundle' ? 0.35 : 0.7,
             maxOutputTokens: input.artifactType === 'code-bundle' ? 16384 : 6144,
             timeoutMs: input.artifactType === 'code-bundle' ? 150_000 : 60_000,
+            reasoningEffort: input.reasoningEffort,
           },
           this.fetchImpl
         );
@@ -401,6 +472,7 @@ export class AgentRunner {
     apiKey: string;
     baseUrl?: string;
     preferredModel: string;
+    reasoningEffort?: ReasoningEffort;
   }): Promise<{ files: CodeFile[]; notes: string; usage: TokenUsage; modelUsed: string }> {
     const spec = AI_PROVIDERS[params.provider];
     if (spec.needsApiKey && !params.apiKey.trim()) {
@@ -448,6 +520,7 @@ Fix every error above so that:
             temperature: 0.2,
             maxOutputTokens: 12288,
             timeoutMs: 90_000,
+            reasoningEffort: params.reasoningEffort,
           },
           this.fetchImpl
         );
@@ -488,6 +561,7 @@ Fix every error above so that:
     apiKey: string;
     baseUrl?: string;
     preferredModel: string;
+    reasoningEffort?: ReasoningEffort;
   }): Promise<{ reply: string; usage: TokenUsage; modelUsed: string }> {
     const spec = AI_PROVIDERS[params.provider];
     if (spec.needsApiKey && !params.apiKey.trim()) {
@@ -514,6 +588,7 @@ Fix every error above so that:
             temperature: 0.7,
             maxOutputTokens: 2048,
             timeoutMs: 35_000,
+            reasoningEffort: params.reasoningEffort,
           },
           this.fetchImpl
         );

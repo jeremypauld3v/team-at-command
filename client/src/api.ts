@@ -332,6 +332,7 @@ export const tacApi = {
     clearApiKey?: boolean;
     fastModel?: string;
     proModel?: string;
+    reasoningEffort?: import('../../shared/types').ReasoningEffort;
     budgetCapUsd?: number;
     maxLoopTurns?: number;
     requirePlanApproval?: boolean;

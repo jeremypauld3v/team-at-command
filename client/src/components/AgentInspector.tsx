@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { MessageSquare, Save, Send, SlidersHorizontal, Sparkles, X } from 'lucide-react';
 import type { AgentProfile, AgentUpdateInput, AiProviderId } from '../../../shared/types';
 import { AI_PROVIDERS, AI_PROVIDER_LIST } from '../../../shared/aiProviders';
+import { MarkdownView } from './MarkdownView';
 
 interface AgentInspectorProps {
   agent: AgentProfile;
@@ -166,7 +167,11 @@ export const AgentInspector: React.FC<AgentInspectorProps> = ({
           <div className="inspector-chat">
             {messages.map((m, idx) => (
               <div key={idx} className={`chat-bubble bubble-${m.from}`}>
-                {m.text}
+                {m.from === 'agent' ? (
+                  <MarkdownView content={m.text} variant="compact" />
+                ) : (
+                  m.text
+                )}
               </div>
             ))}
             {sending && (
@@ -246,6 +251,20 @@ export const AgentInspector: React.FC<AgentInspectorProps> = ({
                 value={modelOverride}
                 onChange={(e) => setModelOverride(e.target.value)}
               />
+              <div className="model-presets-row">
+                {Array.from(new Set([...effectiveSpec.proModels, ...effectiveSpec.fastModels]))
+                  .slice(0, 4)
+                  .map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      className={`model-preset-chip ${modelOverride === m ? 'active' : ''}`}
+                      onClick={() => setModelOverride(modelOverride === m ? '' : m)}
+                    >
+                      {m}
+                    </button>
+                  ))}
+              </div>
             </label>
           </div>
           <div className="mini-field">

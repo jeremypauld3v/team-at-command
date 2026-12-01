@@ -15,8 +15,14 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { AiProviderId, CompanySettings, CompanyStateSnapshot } from '../../../shared/types';
+import type {
+  AiProviderId,
+  CompanySettings,
+  CompanyStateSnapshot,
+  ReasoningEffort,
+} from '../../../shared/types';
 import { AI_PROVIDERS, AI_PROVIDER_LIST } from '../../../shared/aiProviders';
+import { MarkdownView } from './MarkdownView';
 
 /* ================= CONFERENCE ROOM STANDUP MODAL ================= */
 interface StandupModalProps {
@@ -143,7 +149,7 @@ export const StandupModal: React.FC<StandupModalProps> = ({
                   <strong>{msg.agentName}</strong>
                   <span>{msg.role}</span>
                 </div>
-                <p>{msg.message}</p>
+                <MarkdownView content={msg.message} variant="compact" />
               </div>
             ))
           )}
@@ -298,6 +304,7 @@ interface SettingsModalProps {
     clearApiKey?: boolean;
     fastModel?: string;
     proModel?: string;
+    reasoningEffort?: ReasoningEffort;
     budgetCapUsd?: number;
     maxLoopTurns?: number;
     requirePlanApproval?: boolean;
@@ -312,6 +319,13 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
+const EFFORT_OPTIONS: Array<{ id: ReasoningEffort; label: string; hint: string }> = [
+  { id: 'auto', label: 'Auto', hint: 'Model default' },
+  { id: 'low', label: 'Low', hint: 'Fast & light' },
+  { id: 'medium', label: 'Medium', hint: 'Balanced' },
+  { id: 'high', label: 'High', hint: 'Deep thinking' },
+];
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   onSave,
@@ -323,6 +337,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [customBaseUrl, setCustomBaseUrl] = useState(settings.customBaseUrl || '');
   const [fastModel, setFastModel] = useState(settings.fastModel);
   const [proModel, setProModel] = useState(settings.proModel);
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(
+    settings.reasoningEffort || 'auto'
+  );
   const [budgetCapUsd, setBudgetCapUsd] = useState(
     settings.budgetCapUsd > 0 ? settings.budgetCapUsd : 2.0
   );
@@ -378,6 +395,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           apiKey: trimmedKey,
           fastModel: chosenFast,
           proModel: chosenPro,
+          reasoningEffort,
           budgetCapUsd: unlimitedBudget ? 0 : Math.max(0, Number(budgetCapUsd) || 0),
           maxLoopTurns: Number(maxLoopTurns) || 2,
           requirePlanApproval,
@@ -416,6 +434,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
         fastModel: fastModel.trim() || spec.defaultFastModel,
         proModel: proModel.trim() || spec.defaultProModel,
+        reasoningEffort,
         budgetCapUsd: unlimitedBudget ? 0 : Number(budgetCapUsd),
         maxLoopTurns: Number(maxLoopTurns),
         requirePlanApproval,
@@ -539,6 +558,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onChange={(e) => setFastModel(e.target.value)}
                 placeholder={spec.defaultFastModel}
               />
+              <div className="model-presets-row" role="group" aria-label="Fast model presets">
+                {spec.fastModels.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={`model-preset-chip ${fastModel === m ? 'active' : ''}`}
+                    onClick={() => setFastModel(m)}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
               <datalist id={`fast-models-${aiProvider}`}>
                 {spec.fastModels.map((m) => (
                   <option key={m} value={m} />
@@ -555,12 +586,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onChange={(e) => setProModel(e.target.value)}
                 placeholder={spec.defaultProModel}
               />
+              <div className="model-presets-row" role="group" aria-label="Pro model presets">
+                {spec.proModels.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={`model-preset-chip ${proModel === m ? 'active' : ''}`}
+                    onClick={() => setProModel(m)}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
               <datalist id={`pro-models-${aiProvider}`}>
                 {spec.proModels.map((m) => (
                   <option key={m} value={m} />
                 ))}
               </datalist>
             </label>
+          </div>
+
+          <div className="mini-field">
+            <span>Reasoning / Thinking Effort</span>
+            <div className="effort-grid" role="group" aria-label="Reasoning Effort">
+              {EFFORT_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`effort-btn ${reasoningEffort === opt.id ? 'active' : ''}`}
+                  onClick={() => setReasoningEffort(opt.id)}
+                >
+                  <strong>{opt.label}</strong>
+                  <small>{opt.hint}</small>
+                </button>
+              ))}
+            </div>
+            <p className="connect-sub" style={{ marginTop: 3 }}>
+              Controls thinking depth (Gemini thinkingLevel, OpenAI/OpenRouter reasoning effort,
+              Claude extended thinking).
+            </p>
           </div>
 
           <div className="ai-test-row">

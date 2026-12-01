@@ -168,6 +168,8 @@ export interface ProviderKeyStatus {
   masked: string;
 }
 
+export type ReasoningEffort = 'auto' | 'low' | 'medium' | 'high';
+
 export interface CompanySettings {
   mode: 'live';
   aiProvider: AiProviderId;
@@ -177,6 +179,7 @@ export interface CompanySettings {
   providerKeys: Record<AiProviderId, ProviderKeyStatus>;
   fastModel: string;
   proModel: string;
+  reasoningEffort: ReasoningEffort;
   budgetCapUsd: number;
   maxLoopTurns: number;
   requirePlanApproval: boolean;

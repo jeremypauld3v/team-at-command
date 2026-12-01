@@ -26,15 +26,15 @@ export const AI_PROVIDERS: Record<AiProviderId, AiProviderSpec> = {
     defaultProModel: 'gemini-4-neon',
     fastModels: [
       'gemini-4-hydrogen',
+      'gemini-4-argon',
       'gemini-3.8-flash',
       'gemini-3.5-flash',
-      'gemini-3.5-flash-lite',
     ],
     proModels: [
-      'gemini-4-neon',
       'gemini-4-carbon',
+      'gemini-4-neon',
       'gemini-4-hydrogen',
-      'gemini-3.5-flash',
+      'gemini-4-argon',
     ],
     note: 'Works with your Google AI Studio key & Google AI Ultra monthly Cloud credits.',
   },

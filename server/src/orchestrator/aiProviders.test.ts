@@ -180,3 +180,75 @@ test('AgentRunner.testConnection enforces required API keys and succeeds when pr
   assert.match(okRes.message, /Connected to DeepSeek/);
   assert.equal(maskApiKey('sk-deepseek-valid'), 'sk-dee••••••alid');
 });
+
+test('callAiProvider forwards provider-native reasoningEffort for Claude, OpenRouter, and OpenAI reasoning models', async () => {
+  let claudeBody: Record<string, unknown> = {};
+  await callAiProvider(
+    {
+      provider: 'anthropic',
+      apiKey: 'sk-ant-test',
+      model: 'claude-sonnet-4-5',
+      systemInstruction: 'Arch',
+      prompt: 'Plan',
+      temperature: 0.4,
+      maxOutputTokens: 2048,
+      timeoutMs: 5000,
+      reasoningEffort: 'medium',
+    },
+    async (_url, init) => {
+      claudeBody = JSON.parse(String(init?.body || '{}'));
+      return mockJsonResponse({
+        content: [{ type: 'text', text: 'OK' }],
+        usage: { input_tokens: 10, output_tokens: 5 },
+      });
+    }
+  );
+  assert.deepEqual(claudeBody.thinking, { type: 'enabled', budget_tokens: 4096 });
+  assert.equal(claudeBody.temperature, undefined);
+
+  let openRouterBody: Record<string, unknown> = {};
+  await callAiProvider(
+    {
+      provider: 'openrouter',
+      apiKey: 'sk-or-test',
+      model: 'google/gemini-2.5-pro',
+      systemInstruction: 'Dev',
+      prompt: 'Code',
+      temperature: 0.3,
+      maxOutputTokens: 2048,
+      timeoutMs: 5000,
+      reasoningEffort: 'high',
+    },
+    async (_url, init) => {
+      openRouterBody = JSON.parse(String(init?.body || '{}'));
+      return mockJsonResponse({
+        choices: [{ message: { content: 'OK' } }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+      });
+    }
+  );
+  assert.deepEqual(openRouterBody.reasoning, { effort: 'high' });
+
+  let openAiBody: Record<string, unknown> = {};
+  await callAiProvider(
+    {
+      provider: 'openai',
+      apiKey: 'sk-openai-test',
+      model: 'o3-mini',
+      systemInstruction: 'Dev',
+      prompt: 'Solve',
+      temperature: 0.2,
+      maxOutputTokens: 2048,
+      timeoutMs: 5000,
+      reasoningEffort: 'low',
+    },
+    async (_url, init) => {
+      openAiBody = JSON.parse(String(init?.body || '{}'));
+      return mockJsonResponse({
+        choices: [{ message: { content: 'OK' } }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+      });
+    }
+  );
+  assert.equal(openAiBody.reasoning_effort, 'low');
+});

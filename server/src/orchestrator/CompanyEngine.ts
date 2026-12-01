@@ -17,6 +17,7 @@ import type {
   ProjectTask,
   ProjectWorkspaceState,
   ProviderKeyStatus,
+  ReasoningEffort,
   TerminalLogEntry,
   ZoneId,
 } from '../../../shared/types.js';
@@ -125,6 +126,9 @@ export class CompanyEngine {
     const spec = AI_PROVIDERS[s.aiProvider];
     if (!s.fastModel) s.fastModel = spec.defaultFastModel;
     if (!s.proModel) s.proModel = spec.defaultProModel;
+    if (!s.reasoningEffort || !['auto', 'low', 'medium', 'high'].includes(s.reasoningEffort)) {
+      s.reasoningEffort = 'auto';
+    }
     s.providerKeys = this.buildPublicProviderKeys();
     s.hasApiKey = s.providerKeys[s.aiProvider].hasKey;
     s.apiKeyMasked = s.providerKeys[s.aiProvider].masked;
@@ -225,6 +229,7 @@ export class CompanyEngine {
         providerKeys: publicKeys,
         fastModel: AI_PROVIDERS[defaultProvider].defaultFastModel,
         proModel: AI_PROVIDERS[defaultProvider].defaultProModel,
+        reasoningEffort: 'auto',
         budgetCapUsd: 2.0,
         maxLoopTurns: 2,
         requirePlanApproval: true,
@@ -342,6 +347,7 @@ export class CompanyEngine {
     providerKeys?: Partial<Record<AiProviderId, string>>;
     fastModel?: string;
     proModel?: string;
+    reasoningEffort?: ReasoningEffort;
     budgetCapUsd?: number;
     maxLoopTurns?: number;
     requirePlanApproval?: boolean;
@@ -395,6 +401,12 @@ export class CompanyEngine {
     this.state.settings.mode = 'live';
     if (patch.fastModel?.trim()) this.state.settings.fastModel = patch.fastModel.trim();
     if (patch.proModel?.trim()) this.state.settings.proModel = patch.proModel.trim();
+    if (
+      patch.reasoningEffort &&
+      ['auto', 'low', 'medium', 'high'].includes(patch.reasoningEffort)
+    ) {
+      this.state.settings.reasoningEffort = patch.reasoningEffort;
+    }
     if (typeof patch.budgetCapUsd === 'number' && patch.budgetCapUsd >= 0) {
       this.state.settings.budgetCapUsd = Number(patch.budgetCapUsd.toFixed(2));
     }
@@ -660,6 +672,7 @@ export class CompanyEngine {
         apiKey: agentAi.apiKey,
         baseUrl: agentAi.baseUrl,
         preferredModel: agentAi.preferredModel,
+        reasoningEffort: this.state.settings.reasoningEffort,
       });
 
       agent.tokensUsed += result.usage.totalTokens;
@@ -1070,6 +1083,7 @@ export class CompanyEngine {
             apiKey: agentAi.apiKey,
             baseUrl: agentAi.baseUrl,
             preferredModel: agentAi.preferredModel,
+            reasoningEffort: this.state.settings.reasoningEffort,
           });
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : 'AI provider error';
@@ -1380,6 +1394,7 @@ export class CompanyEngine {
           apiKey: devAi.apiKey,
           baseUrl: devAi.baseUrl,
           preferredModel: devAi.preferredModel,
+          reasoningEffort: this.state.settings.reasoningEffort,
         });
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : 'Auto-fix failed';
@@ -1614,6 +1629,7 @@ export class CompanyEngine {
       apiKey: agentAi.apiKey,
       baseUrl: agentAi.baseUrl,
       preferredModel: agentAi.preferredModel,
+      reasoningEffort: this.state.settings.reasoningEffort,
     });
 
     agent.tokensUsed += result.usage.totalTokens;
@@ -1684,6 +1700,7 @@ export class CompanyEngine {
           apiKey: agentAi.apiKey,
           baseUrl: agentAi.baseUrl,
           preferredModel: agentAi.preferredModel,
+          reasoningEffort: this.state.settings.reasoningEffort,
         });
         update = res.reply;
         agent.tokensUsed += res.usage.totalTokens;
