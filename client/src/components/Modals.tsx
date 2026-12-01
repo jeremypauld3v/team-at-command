@@ -358,13 +358,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleTest = async () => {
     setTesting(true);
     try {
+      const trimmedKey = apiKey.trim();
+      const trimmedBase = customBaseUrl.trim();
+      const chosenFast = fastModel.trim() || spec.defaultFastModel;
+      const chosenPro = proModel.trim() || spec.defaultProModel;
       const res = await onTestAi({
         aiProvider,
-        ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
-        ...(customBaseUrl.trim() ? { customBaseUrl: customBaseUrl.trim() } : {}),
-        model: fastModel.trim() || spec.defaultFastModel,
+        ...(trimmedKey ? { apiKey: trimmedKey } : {}),
+        ...(trimmedBase ? { customBaseUrl: trimmedBase } : {}),
+        model: chosenFast,
       });
       setTestBanner({ ok: res.ok, message: res.message });
+      if (res.ok && trimmedKey) {
+        await onSave({
+          aiProvider,
+          customBaseUrl: trimmedBase,
+          apiKey: trimmedKey,
+          fastModel: chosenFast,
+          proModel: chosenPro,
+          budgetCapUsd: unlimitedBudget ? 0 : Math.max(0, Number(budgetCapUsd) || 0),
+          maxLoopTurns: Number(maxLoopTurns) || 2,
+          requirePlanApproval,
+          requireFinalApproval,
+        });
+        setApiKey('');
+      }
     } catch (err) {
       setTestBanner({
         ok: false,
@@ -577,8 +595,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </span>
               <input
                 type="number"
-                step="0.25"
-                min="0.1"
+                step="any"
+                min="0"
                 disabled={unlimitedBudget}
                 className="text-input"
                 value={budgetCapUsd}

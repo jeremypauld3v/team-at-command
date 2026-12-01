@@ -281,8 +281,8 @@ export class AgentRunner {
           systemInstruction: 'Reply concisely.',
           prompt: 'Reply with just READY',
           temperature: 0,
-          maxOutputTokens: 512,
-          timeoutMs: 20_000,
+          maxOutputTokens: 1024,
+          timeoutMs: 25_000,
         },
         this.fetchImpl
       );
@@ -334,8 +334,8 @@ export class AgentRunner {
             systemInstruction,
             prompt,
             temperature: input.artifactType === 'code-bundle' ? 0.35 : 0.7,
-            maxOutputTokens: input.artifactType === 'code-bundle' ? 16384 : 3072,
-            timeoutMs: input.artifactType === 'code-bundle' ? 150_000 : 45_000,
+            maxOutputTokens: input.artifactType === 'code-bundle' ? 16384 : 6144,
+            timeoutMs: input.artifactType === 'code-bundle' ? 150_000 : 60_000,
           },
           this.fetchImpl
         );
@@ -446,8 +446,8 @@ Fix every error above so that:
             systemInstruction,
             prompt,
             temperature: 0.2,
-            maxOutputTokens: 8192,
-            timeoutMs: 60_000,
+            maxOutputTokens: 12288,
+            timeoutMs: 90_000,
           },
           this.fetchImpl
         );
@@ -512,8 +512,8 @@ Fix every error above so that:
             systemInstruction,
             prompt: fullPrompt,
             temperature: 0.7,
-            maxOutputTokens: 512,
-            timeoutMs: 25_000,
+            maxOutputTokens: 2048,
+            timeoutMs: 35_000,
           },
           this.fetchImpl
         );

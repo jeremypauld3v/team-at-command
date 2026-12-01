@@ -486,6 +486,13 @@ function parseMultiFileCodeResponse(text: string): { summary: string; files: Cod
   };
 }
 
+const GEMINI_MOBILE_FALLBACKS = [
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.5-flash',
+  'gemini-4-neon',
+];
+
 async function callDirectAiProvider(params: {
   provider: AiProviderId;
   apiKey: string;
@@ -494,13 +501,13 @@ async function callDirectAiProvider(params: {
   systemPrompt: string;
   userPrompt: string;
   maxTokens?: number;
-}): Promise<{ text: string; tokens: number; costUsd: number }> {
+}): Promise<{ text: string; tokens: number; costUsd: number; modelUsed: string }> {
   const spec = AI_PROVIDERS[params.provider];
   if (spec.needsApiKey && !params.apiKey.trim()) {
     throw new Error(`No API key set for ${spec.label}. Open AI & Keys to paste your key.`);
   }
   const base = (params.customBaseUrl || spec.defaultBaseUrl).replace(/\/+$/, '');
-  const maxTokens = params.maxTokens ?? 1024;
+  const maxTokens = params.maxTokens ?? 2048;
 
   if (params.provider === 'gemini') {
     const url = `${base}/v1beta/models/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(params.apiKey.trim())}`;
@@ -513,13 +520,21 @@ async function callDirectAiProvider(params: {
         generationConfig: { temperature: 0.4, maxOutputTokens: maxTokens },
       }),
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error?.message || `Gemini HTTP ${res.status}`);
-    const parts = data?.candidates?.[0]?.content?.parts ?? [];
-    const text = parts.map((p: { text?: string }) => p.text || '').join('').trim();
-    if (!text) throw new Error('Gemini returned an empty response');
+    const cand = data?.candidates?.[0];
+    const parts = (cand?.content?.parts ?? []) as Array<{ text?: string; thought?: boolean }>;
+    const visibleParts = parts.filter((p) => !p.thought && typeof p.text === 'string');
+    const text = (visibleParts.length ? visibleParts : parts)
+      .map((p) => p.text || '')
+      .join('')
+      .trim();
+    if (!text) {
+      const reason = cand?.finishReason ? ` (${cand.finishReason})` : '';
+      throw new Error(`Gemini (${params.model}) returned empty output${reason}`);
+    }
     const tokens = Number(data?.usageMetadata?.totalTokenCount || Math.ceil(text.length / 3));
-    return { text, tokens, costUsd: (tokens / 1_000_000) * 0.45 };
+    return { text, tokens, costUsd: (tokens / 1_000_000) * 0.45, modelUsed: params.model };
   }
 
   if (params.provider === 'anthropic') {
@@ -538,7 +553,7 @@ async function callDirectAiProvider(params: {
         messages: [{ role: 'user', content: params.userPrompt }],
       }),
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error?.message || `Anthropic HTTP ${res.status}`);
     const text = (data?.content ?? [])
       .map((c: { text?: string }) => c.text || '')
@@ -548,7 +563,7 @@ async function callDirectAiProvider(params: {
     const tokens = Number(
       (data?.usage?.input_tokens || 0) + (data?.usage?.output_tokens || 0) || Math.ceil(text.length / 3)
     );
-    return { text, tokens, costUsd: (tokens / 1_000_000) * 3.0 };
+    return { text, tokens, costUsd: (tokens / 1_000_000) * 3.0, modelUsed: params.model };
   }
 
   // OpenAI, OpenRouter, DeepSeek, Ollama (OpenAI-compatible /chat/completions)
@@ -571,13 +586,44 @@ async function callDirectAiProvider(params: {
       ],
     }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data?.error?.message || `${spec.label} HTTP ${res.status}`);
   const text = String(data?.choices?.[0]?.message?.content ?? '').trim();
   if (!text) throw new Error(`${spec.label} returned an empty response`);
   const tokens = Number(data?.usage?.total_tokens || Math.ceil(text.length / 3));
   const costUsd = params.provider === 'ollama' ? 0 : (tokens / 1_000_000) * 0.6;
-  return { text, tokens, costUsd };
+  return { text, tokens, costUsd, modelUsed: params.model };
+}
+
+async function callDirectAiWithFallback(params: {
+  provider: AiProviderId;
+  apiKey: string;
+  customBaseUrl: string;
+  model: string;
+  fallbackModel?: string;
+  systemPrompt: string;
+  userPrompt: string;
+  maxTokens?: number;
+}): Promise<{ text: string; tokens: number; costUsd: number; modelUsed: string }> {
+  const candidates =
+    params.provider === 'gemini'
+      ? Array.from(new Set([params.model, params.fallbackModel || '', ...GEMINI_MOBILE_FALLBACKS].filter(Boolean)))
+      : Array.from(new Set([params.model, params.fallbackModel || ''].filter(Boolean)));
+
+  let lastErr: unknown = new Error('AI request failed');
+  for (const m of candidates) {
+    try {
+      return await callDirectAiProvider({ ...params, model: m });
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      // Do not retry other models on explicit invalid API key / auth failure
+      if (/api key|api_key|invalid.*key|unauthorized|permission|401|403/i.test(msg)) {
+        throw err;
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
 class MobileLocalEngine {
@@ -862,13 +908,17 @@ class MobileLocalEngine {
         model,
         systemPrompt: 'Connectivity test.',
         userPrompt: 'Reply ONLY with READY.',
-        maxTokens: 256,
+        maxTokens: 1024,
       });
-      const msg = `Connected to ${spec.label} (${model}): "${out.text.slice(0, 40)}"`;
+      if (override?.apiKey?.trim()) {
+        this.secrets.aiKeys[prov] = override.apiKey.trim();
+        this.saveSecrets();
+      }
+      const msg = `Connected to ${spec.label} (${out.modelUsed}): "${out.text.slice(0, 40)}"`;
       this.state.settings.lastAiTestStatus = 'ok';
       this.state.settings.lastAiTestMessage = msg;
       this.persistAndEmit();
-      return { ok: true, message: msg, modelUsed: model, state: this.getSnapshot() };
+      return { ok: true, message: msg, modelUsed: out.modelUsed, state: this.getSnapshot() };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'AI connection test failed';
       this.state.settings.lastAiTestStatus = 'error';
@@ -1007,13 +1057,14 @@ class MobileLocalEngine {
       } catch (err) {
         if (this.runToken !== myRun) return;
         const msg = err instanceof Error ? err.message : 'AI provider request failed';
+        const isKeyErr = /no api key|api_key|invalid.*key|unauthorized|401|403/i.test(msg);
         task.status = 'needs_boss_input';
         task.updatedAt = nowIso();
         proj.status = 'paused_approval';
         agent.status = 'blocked';
         agent.carryingItem = null;
         agent.progress = 0;
-        agent.speech = 'AI error — check AI & Keys!';
+        agent.speech = isKeyErr ? 'Missing/invalid API key' : `AI error: ${msg.slice(0, 34)}`;
         this.pushActivity(agent.id, agent.name, 'guardrail', `Stage "${stageDef.title}" stopped: ${msg}`);
         this.persistAndEmit();
         return;
@@ -1149,21 +1200,29 @@ class MobileLocalEngine {
       agent.modelOverride ||
       (agent.modelTier === 'pro' ? this.state.settings.proModel : this.state.settings.fastModel);
     const playbookTxt = this.state.playbook.map((r) => `- ${r.rule}`).join('\n');
+    const priorDocs = this.state.artifacts
+      .filter((a) => a.projectId === proj.id)
+      .slice(0, 3)
+      .reverse()
+      .map((a) => `### ${a.title}\n${a.content.slice(0, 700)}`)
+      .join('\n\n');
+    const priorContext = priorDocs ? `\n\nPREVIOUS TEAM HANDOFFS:\n${priorDocs}` : '';
 
     if (stage.kind === 'code') {
-      const res = await callDirectAiProvider({
+      const res = await callDirectAiWithFallback({
         provider: prov,
         apiKey: key,
         customBaseUrl: this.state.settings.customBaseUrl,
         model,
-        systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}\nReturn ONLY valid JSON: {"summary":"...","files":[{"path":"index.html","language":"html","content":"..."},{"path":"styles.css","language":"css","content":"..."},{"path":"core.mjs","language":"javascript","content":"..."},{"path":"app.js","language":"javascript","content":"..."}]}`,
-        userPrompt: `Project Goal: ${proj.goal}\nStage: ${stage.title}${revisionNote ? `\nBoss Revision Feedback: ${revisionNote}` : ''}\nBuild a clean, working mobile-friendly interactive app with index.html linking styles.css and app.js.`,
-        maxTokens: 3200,
+        fallbackModel: this.state.settings.fastModel,
+        systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}\nOutput complete working multi-file code using fenced blocks with file:<path> headers:\n\`\`\`file:index.html\n...\n\`\`\`\n\`\`\`file:styles.css\n...\n\`\`\`\n\`\`\`file:core.mjs\n...\n\`\`\`\n\`\`\`file:app.js\n...\n\`\`\`\n\`\`\`file:tests/app.test.mjs\n...\n\`\`\``,
+        userPrompt: `Project Goal: ${proj.goal}\nStage: ${stage.title}${priorContext}${revisionNote ? `\nBoss Revision Feedback: ${revisionNote}` : ''}\nBuild a complete, working, mobile-first interactive web app where index.html links styles.css and app.js, core.mjs exports pure testable functions, and tests/app.test.mjs verifies core.mjs with simple if/throw assertions (no external imports other than ../core.mjs).`,
+        maxTokens: 12288,
       });
       const parsed = parseMultiFileCodeResponse(res.text);
       const previewHtml = buildPreviewHtml(parsed.files);
       return {
-        markdown: `## ${stage.title}\n\n${parsed.summary}\n\n**Files created:** ${parsed.files.map((f) => `\`${f.path}\``).join(', ')}`,
+        markdown: `## ${stage.title}\n\n${parsed.summary}\n\n**Model:** \`${res.modelUsed}\`\n**Files created:** ${parsed.files.map((f) => `\`${f.path}\``).join(', ')}`,
         files: parsed.files,
         previewHtml,
         tokens: res.tokens,
@@ -1177,14 +1236,15 @@ class MobileLocalEngine {
         ? `\nWorkspace Files:\n${ws.files.map((f) => `- ${f.path} (${f.content.length} chars)`).join('\n')}`
         : '';
 
-    const res = await callDirectAiProvider({
+    const res = await callDirectAiWithFallback({
       provider: prov,
       apiKey: key,
       customBaseUrl: this.state.settings.customBaseUrl,
       model,
+      fallbackModel: this.state.settings.fastModel,
       systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}`,
-      userPrompt: `Project Goal: ${proj.goal}\nStage: ${stage.title} — ${stage.description}${qaContext}${revisionNote ? `\nBoss Revision Request: ${revisionNote}` : ''}\nProduce a crisp, structured markdown deliverable.`,
-      maxTokens: 1200,
+      userPrompt: `Project Goal: ${proj.goal}\nStage: ${stage.title} — ${stage.description}${priorContext}${qaContext}${revisionNote ? `\nBoss Revision Request: ${revisionNote}` : ''}\nProduce a crisp, structured markdown deliverable (max ~350 words).`,
+      maxTokens: 6144,
     });
     return { markdown: res.text, previewHtml: null, tokens: res.tokens, costUsd: res.costUsd };
   }
@@ -1195,15 +1255,18 @@ class MobileLocalEngine {
     const errors: string[] = [];
     let checks = 0;
 
+    const stripEsm = (src: string) =>
+      src
+        .replace(/^\s*import[\s\S]*?from\s+['"][^'"]+['"];?/gm, '')
+        .replace(/^\s*import\s+['"][^'"]+['"];?/gm, '')
+        .replace(/\bexport\s+(default\s+)?/g, '');
+
     for (const f of ws.files) {
       if (f.path.endsWith('.js') || f.path.endsWith('.mjs')) {
         checks++;
         try {
-          const clean = f.content
-            .replace(/^\s*import\s+.*$/gm, '')
-            .replace(/\bexport\s+(default\s+)?/g, '');
           // eslint-disable-next-line no-new-func
-          new Function(clean);
+          new Function(stripEsm(f.content));
         } catch (err) {
           errors.push(`${f.path}: ${err instanceof Error ? err.message : 'Syntax error'}`);
         }
@@ -1215,10 +1278,20 @@ class MobileLocalEngine {
     if (coreFile && testFile) {
       checks++;
       try {
-        const cleanCore = coreFile.content.replace(/\bexport\s+/g, '');
-        const cleanTest = testFile.content.replace(/^\s*import\s+.*$/gm, '');
+        const shim = `
+          const assert = Object.assign((cond, msg) => { if (!cond) throw new Error(msg || 'Assertion failed'); }, {
+            ok: (v, m) => { if (!v) throw new Error(m || 'Expected truthy'); },
+            equal: (a, b, m) => { if (a != b) throw new Error(m || (a + ' != ' + b)); },
+            strictEqual: (a, b, m) => { if (a !== b) throw new Error(m || (a + ' !== ' + b)); },
+            deepStrictEqual: (a, b, m) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(m || 'Deep equality failed'); },
+            throws: (fn, m) => { let ok = false; try { fn(); } catch { ok = true; } if (!ok) throw new Error(m || 'Expected throw'); },
+          });
+          const test = (_name, fn) => fn();
+          const it = test;
+          const describe = (_name, fn) => fn();
+        `;
         // eslint-disable-next-line no-new-func
-        new Function(`${cleanCore}\n${cleanTest}`)();
+        new Function(`${shim}\n${stripEsm(coreFile.content)}\n${stripEsm(testFile.content)}`)();
       } catch (err) {
         errors.push(`Unit test failed: ${err instanceof Error ? err.message : 'Assertion error'}`);
       }
@@ -1358,14 +1431,15 @@ class MobileLocalEngine {
       ag.modelOverride ||
       (ag.modelTier === 'pro' ? this.state.settings.proModel : this.state.settings.fastModel);
 
-    const res = await callDirectAiProvider({
+    const res = await callDirectAiWithFallback({
       provider: prov,
       apiKey: key,
       customBaseUrl: this.state.settings.customBaseUrl,
       model,
+      fallbackModel: this.state.settings.fastModel,
       systemPrompt: `${ag.systemPrompt} Reply concisely as ${ag.name} (${ag.role}) speaking directly to your CEO.`,
       userPrompt: message,
-      maxTokens: 512,
+      maxTokens: 2048,
     });
     const reply = res.text;
     ag.tokensUsed += res.tokens;
@@ -1626,14 +1700,15 @@ class MobileLocalEngine {
           if (agentSpec.needsApiKey && !agentKey) {
             throw new Error(`No API key configured for ${agentSpec.label}. Open AI & Keys first.`);
           }
-          const res = await callDirectAiProvider({
+          const res = await callDirectAiWithFallback({
             provider: agentProv,
             apiKey: agentKey,
             customBaseUrl: this.state.settings.customBaseUrl,
             model,
+            fallbackModel: this.state.settings.fastModel,
             systemPrompt: `${a.systemPrompt} Reply in 1-2 crisp sentences during a quick team standup.`,
             userPrompt: `Boss standup directive: "${dir}". What is your concrete action plan from ${a.department}?`,
-            maxTokens: 160,
+            maxTokens: 1536,
           });
           a.tokensUsed += res.tokens;
           a.estimatedCostUsd += res.costUsd;
