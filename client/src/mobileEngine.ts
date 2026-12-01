@@ -692,6 +692,35 @@ async function callDirectAiProvider(params: {
   return { text, tokens, costUsd, modelUsed: params.model };
 }
 
+function isAuthFailureMessage(msg: string): boolean {
+  return /api key|api_key|invalid.*key|unauthorized|permission|401|403/i.test(msg);
+}
+
+function isTransientNetworkOrServerError(msg: string): boolean {
+  return /unable to resolve|unknownhost|failed to fetch|networkerror|network request failed|load failed|socket|timed out|timeout|econnreset|etimedout|broken pipe|connection reset|connection closed|err_network|err_internet|http 429|http 500|http 502|http 503|http 504|overloaded|temporarily unavailable|rate limit/i.test(
+    msg
+  );
+}
+
+async function waitForRetryBackoff(ms: number): Promise<void> {
+  if (typeof window !== 'undefined' && typeof navigator !== 'undefined' && navigator.onLine === false) {
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.removeEventListener('online', done);
+        window.clearTimeout(timer);
+        resolve();
+      };
+      const timer = window.setTimeout(done, Math.max(ms, 4500));
+      window.addEventListener('online', done, { once: true });
+    });
+    return;
+  }
+  await new Promise((r) => setTimeout(r, ms));
+}
+
 async function callDirectAiWithFallback(params: {
   provider: AiProviderId;
   apiKey: string;
@@ -702,22 +731,47 @@ async function callDirectAiWithFallback(params: {
   userPrompt: string;
   maxTokens?: number;
   reasoningEffort?: ReasoningEffort;
+  onRetry?: (attempt: number, maxAttempts: number, reason: string) => void;
 }): Promise<{ text: string; tokens: number; costUsd: number; modelUsed: string }> {
   const candidates =
     params.provider === 'gemini'
       ? Array.from(new Set([params.model, params.fallbackModel || '', ...GEMINI_MOBILE_FALLBACKS].filter(Boolean)))
       : Array.from(new Set([params.model, params.fallbackModel || ''].filter(Boolean)));
 
+  const retryDelaysMs = [1500, 3500, 7000];
   let lastErr: unknown = new Error('AI request failed');
-  for (const m of candidates) {
-    try {
-      return await callDirectAiProvider({ ...params, model: m });
-    } catch (err) {
-      lastErr = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      // Do not retry other models on explicit invalid API key / auth failure
-      if (/api key|api_key|invalid.*key|unauthorized|permission|401|403/i.test(msg)) {
-        throw err;
+
+  for (let cIdx = 0; cIdx < candidates.length; cIdx++) {
+    const m = candidates[cIdx];
+    const maxRetries = cIdx === 0 ? retryDelaysMs.length : 1;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        return await callDirectAiProvider({ ...params, model: m });
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+
+        // Never retry other models on explicit invalid API key / auth failure
+        if (isAuthFailureMessage(msg)) {
+          throw err;
+        }
+
+        // Transient DNS / Wi-Fi blip / Android HttpURLConnection drop / 429 / 5xx:
+        // Retry the SAME chosen model with exponential backoff instead of instantly failing!
+        if (isTransientNetworkOrServerError(msg) && attempt < maxRetries) {
+          params.onRetry?.(attempt + 1, maxRetries, msg);
+          await waitForRetryBackoff(retryDelaysMs[attempt] ?? 4000);
+          continue;
+        }
+
+        // If the primary model exhausted network retries (offline / DNS down), don't spam 5 more models
+        if (isTransientNetworkOrServerError(msg)) {
+          throw new Error(`Network/API connection dropped (${msg}). Check internet and tap Retry.`);
+        }
+
+        // Model-specific error (e.g., unsupported model / empty output): try next fallback model
+        break;
       }
     }
   }
@@ -1573,6 +1627,13 @@ class MobileLocalEngine {
         userPrompt: `Project Goal: ${proj.goal}\nBOSS FOLLOW-UP REQUEST: ${instruction}${existingFilesBlock}\nApply the follow-up cleanly to the existing app. Output full updated contents for every file you modify or add.`,
         maxTokens: 12288,
         reasoningEffort: this.state.settings.reasoningEffort,
+        onRetry: (attempt, maxAttempts) => {
+          if (!this.isCurrentProjectRun(projectId, myRun)) return;
+          this.setAgentVisualForProject(bpState, projectId, agent.id, {
+            speech: `Network blip — retrying (${attempt}/${maxAttempts})...`,
+          });
+          this.persistAndEmit();
+        },
       });
 
       if (!this.isCurrentProjectRun(projectId, myRun)) return;
@@ -1652,6 +1713,35 @@ class MobileLocalEngine {
     }
   }
 
+  cancelProject(projectId: string): CompanyStateSnapshot {
+    const located = this.findBlueprintStateByProject(projectId);
+    if (!located) return this.getSnapshot();
+    const { bpState } = located;
+    this.nextProjectRunToken(projectId);
+    const proj = bpState.projects.find((p) => p.id === projectId);
+    if (proj && proj.status === 'active') {
+      proj.status = 'paused_approval';
+    }
+    const activeTasks = bpState.tasks.filter(
+      (t) => t.projectId === projectId && t.status === 'in_progress'
+    );
+    activeTasks.forEach((t) => {
+      t.status = 'needs_boss_input';
+      t.updatedAt = nowIso();
+      this.setAgentVisualForProject(bpState, projectId, t.assigneeId, {
+        status: 'idle',
+        carryingItem: null,
+        progress: 0,
+        speech: 'Paused by Boss — tap Retry anytime.',
+      });
+    });
+    if (proj) {
+      this.pushActivityTo(bpState, null, 'Boss', 'guardrail', `[${proj.title}] Stopped running stage.`);
+    }
+    this.persistAndEmit();
+    return this.getSnapshot();
+  }
+
   resumeProject(projectId: string): CompanyStateSnapshot {
     const located = this.findBlueprintStateByProject(projectId);
     if (!located) return this.getSnapshot();
@@ -1662,6 +1752,10 @@ class MobileLocalEngine {
     if (nextTask) {
       const proj = bpState.projects.find((p) => p.id === projectId);
       if (proj) proj.status = 'active';
+      this.setAgentVisualForProject(bpState, projectId, nextTask.assigneeId, {
+        status: 'working',
+        speech: 'Retrying stage...',
+      });
       this.persistAndEmit();
       if (nextTask.title.startsWith('Follow-Up')) {
         void this.runFollowUpIteration(bpId, projectId, nextTask.id, nextTask.assigneeId, nextTask.description);
@@ -1928,6 +2022,12 @@ class MobileLocalEngine {
         userPrompt: `Project Goal: ${proj.goal}\nStage: ${stage.title}${priorContext}${revisionNote ? `\nBoss Revision Feedback: ${revisionNote}` : ''}\nBuild a complete, working, mobile-first interactive web app where index.html links styles.css and app.js, core.mjs exports pure testable functions, and tests/app.test.mjs verifies core.mjs with simple if/throw assertions (no external imports other than ../core.mjs).`,
         maxTokens: 12288,
         reasoningEffort: this.state.settings.reasoningEffort,
+        onRetry: (attempt, maxAttempts) => {
+          this.setAgentVisualForProject(bpState, proj.id, agent.id, {
+            speech: `Network blip — retrying (${attempt}/${maxAttempts})...`,
+          });
+          this.persistAndEmit();
+        },
       });
       const parsed = parseMultiFileCodeResponse(res.text);
       const previewHtml = buildPreviewHtml(parsed.files);
@@ -1956,6 +2056,12 @@ class MobileLocalEngine {
       userPrompt: `Project Goal: ${proj.goal}\nStage: ${stage.title} — ${stage.description}${priorContext}${qaContext}${revisionNote ? `\nBoss Revision Request: ${revisionNote}` : ''}\nProduce a crisp, structured markdown deliverable (max ~350 words).`,
       maxTokens: 6144,
       reasoningEffort: this.state.settings.reasoningEffort,
+      onRetry: (attempt, maxAttempts) => {
+        this.setAgentVisualForProject(bpState, proj.id, agent.id, {
+          speech: `Network blip — retrying (${attempt}/${maxAttempts})...`,
+        });
+        this.persistAndEmit();
+      },
     });
     return { markdown: res.text, previewHtml: null, tokens: res.tokens, costUsd: res.costUsd };
   }

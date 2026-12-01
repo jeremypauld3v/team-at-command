@@ -1,4 +1,4 @@
-import type { AiProviderId } from './types.js';
+import type { AiProviderId, ReasoningEffort } from './types.js';
 
 export interface AiProviderSpec {
   id: AiProviderId;
@@ -12,6 +12,167 @@ export interface AiProviderSpec {
   fastModels: string[];
   proModels: string[];
   note: string;
+}
+
+export interface EffortOptionSpec {
+  id: ReasoningEffort;
+  label: string;
+  hint: string;
+}
+
+export interface ModelEffortCapabilities {
+  supported: boolean;
+  options: EffortOptionSpec[];
+  description: string;
+}
+
+export function getEffortCapabilities(
+  provider: AiProviderId,
+  fastModel: string,
+  proModel: string
+): ModelEffortCapabilities {
+  const models = [fastModel || '', proModel || ''].map((m) => m.trim().toLowerCase()).filter(Boolean);
+  const has = (re: RegExp) => models.some((m) => re.test(m));
+
+  if (provider === 'gemini') {
+    if (has(/gemini-4/)) {
+      return {
+        supported: true,
+        options: [
+          { id: 'auto', label: 'Auto', hint: 'Default' },
+          { id: 'low', label: 'Low', hint: 'Fast' },
+          { id: 'medium', label: 'Medium', hint: 'Balanced' },
+          { id: 'high', label: 'High', hint: 'Deep' },
+          { id: 'xhigh', label: 'Extra High', hint: 'Max' },
+        ],
+        description: 'Gemini 4 native thinkingLevel (LOW / MEDIUM / HIGH / EXTRA_HIGH).',
+      };
+    }
+    if (has(/gemini-(3|2\.5)/)) {
+      return {
+        supported: true,
+        options: [
+          { id: 'auto', label: 'Auto', hint: 'Default' },
+          { id: 'low', label: 'Low', hint: 'Fast' },
+          { id: 'medium', label: 'Medium', hint: 'Balanced' },
+          { id: 'high', label: 'High', hint: 'Deep' },
+        ],
+        description: 'Gemini 2.5 / 3 thinkingConfig (Low / Medium / High).',
+      };
+    }
+    return {
+      supported: false,
+      options: [],
+      description: 'Selected Gemini models do not use thinking effort — pick Gemini 4 or 3.x to enable.',
+    };
+  }
+
+  if (provider === 'openai') {
+    if (has(/gpt-5|o3-pro/)) {
+      return {
+        supported: true,
+        options: [
+          { id: 'auto', label: 'Auto', hint: 'Default' },
+          { id: 'low', label: 'Low', hint: 'Fast' },
+          { id: 'medium', label: 'Medium', hint: 'Balanced' },
+          { id: 'high', label: 'High', hint: 'Deep' },
+          { id: 'xhigh', label: 'Extra High', hint: 'Max' },
+        ],
+        description: 'OpenAI reasoning_effort (low / medium / high / xhigh).',
+      };
+    }
+    if (has(/(^|\/)o[134]/)) {
+      return {
+        supported: true,
+        options: [
+          { id: 'auto', label: 'Auto', hint: 'Default' },
+          { id: 'low', label: 'Low', hint: 'Fast' },
+          { id: 'medium', label: 'Medium', hint: 'Balanced' },
+          { id: 'high', label: 'High', hint: 'Deep' },
+        ],
+        description: 'OpenAI reasoning_effort for o-series models (low / medium / high).',
+      };
+    }
+    return {
+      supported: false,
+      options: [],
+      description: 'Standard GPT-4 models do not use reasoning effort — pick o3-mini, o4-mini, or gpt-5 to enable.',
+    };
+  }
+
+  if (provider === 'anthropic') {
+    if (has(/claude-(3-7|sonnet-4|opus-4|haiku-4)/)) {
+      return {
+        supported: true,
+        options: [
+          { id: 'auto', label: 'Auto', hint: 'Off / Default' },
+          { id: 'low', label: 'Low', hint: '1k budget' },
+          { id: 'medium', label: 'Medium', hint: '4k budget' },
+          { id: 'high', label: 'High', hint: '10k budget' },
+          { id: 'xhigh', label: 'Extra High', hint: '20k budget' },
+        ],
+        description: 'Claude extended thinking token budget.',
+      };
+    }
+    return {
+      supported: false,
+      options: [],
+      description: 'Selected Claude models do not support extended thinking — pick Claude 4 or 3.7 Sonnet to enable.',
+    };
+  }
+
+  if (provider === 'openrouter') {
+    return {
+      supported: true,
+      options: [
+        { id: 'auto', label: 'Auto', hint: 'Default' },
+        { id: 'low', label: 'Low', hint: 'Fast' },
+        { id: 'medium', label: 'Medium', hint: 'Balanced' },
+        { id: 'high', label: 'High', hint: 'Deep' },
+        { id: 'xhigh', label: 'Extra High', hint: 'Max' },
+      ],
+      description: 'OpenRouter unified reasoning.effort (applied to reasoning-capable models).',
+    };
+  }
+
+  if (provider === 'deepseek') {
+    if (has(/reasoner|r1/)) {
+      return {
+        supported: true,
+        options: [
+          { id: 'auto', label: 'Auto', hint: 'Default' },
+          { id: 'low', label: 'Low', hint: 'Fast' },
+          { id: 'medium', label: 'Medium', hint: 'Balanced' },
+          { id: 'high', label: 'High', hint: 'Deep' },
+        ],
+        description: 'DeepSeek Reasoner thinking effort.',
+      };
+    }
+    return {
+      supported: false,
+      options: [],
+      description: 'deepseek-chat is a standard model — pick deepseek-reasoner to tune thinking effort.',
+    };
+  }
+
+  // Local Ollama / LM Studio
+  if (has(/deepseek-r1|qwen3|qwq|gpt-oss|reasoning|magistral/)) {
+    return {
+      supported: true,
+      options: [
+        { id: 'auto', label: 'Auto', hint: 'Default' },
+        { id: 'low', label: 'Low', hint: 'Fast' },
+        { id: 'medium', label: 'Medium', hint: 'Balanced' },
+        { id: 'high', label: 'High', hint: 'Deep' },
+      ],
+      description: 'Local reasoning model thinking effort (deepseek-r1 / qwen3 / qwq).',
+    };
+  }
+  return {
+    supported: false,
+    options: [],
+    description: 'Standard local models do not expose thinking effort — pick deepseek-r1 or qwen3 to enable.',
+  };
 }
 
 export const AI_PROVIDERS: Record<AiProviderId, AiProviderSpec> = {
@@ -47,8 +208,8 @@ export const AI_PROVIDERS: Record<AiProviderId, AiProviderSpec> = {
     defaultBaseUrl: 'https://api.openai.com/v1',
     defaultFastModel: 'gpt-4.1-mini',
     defaultProModel: 'gpt-4.1',
-    fastModels: ['gpt-4.1-mini', 'gpt-4.1-nano', 'gpt-4o-mini'],
-    proModels: ['gpt-4.1', 'gpt-4o', 'o3-mini'],
+    fastModels: ['gpt-4.1-mini', 'o4-mini', 'gpt-4o-mini'],
+    proModels: ['gpt-5', 'gpt-4.1', 'o3-mini', 'gpt-4o'],
     note: 'Uses standard OpenAI Chat Completions API.',
   },
   anthropic: {
@@ -108,7 +269,7 @@ export const AI_PROVIDERS: Record<AiProviderId, AiProviderSpec> = {
     defaultBaseUrl: 'http://localhost:11434/v1',
     defaultFastModel: 'qwen2.5-coder:7b',
     defaultProModel: 'qwen2.5-coder:14b',
-    fastModels: ['qwen2.5-coder:7b', 'llama3.2', 'gemma3:4b'],
+    fastModels: ['qwen2.5-coder:7b', 'qwen3:8b', 'llama3.2'],
     proModels: ['qwen2.5-coder:14b', 'deepseek-r1:14b', 'llama3.3'],
     note: 'Zero API cost — runs against your local Ollama, LM Studio, or vLLM endpoint.',
   },

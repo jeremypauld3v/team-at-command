@@ -22,7 +22,7 @@ import type {
   IntegrationProvider,
   IntegrationUpdateInput,
 } from '../../../shared/types';
-import { AI_PROVIDERS } from '../../../shared/aiProviders';
+import { AI_PROVIDERS, getEffortCapabilities } from '../../../shared/aiProviders';
 import type { RuntimeConnectionMode } from '../api';
 
 interface ConnectPanelProps {
@@ -288,12 +288,18 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
         <div className="ai-meta-chips">
           <span className="cap-chip">Fast: {state.settings.fastModel}</span>
           <span className="cap-chip">Pro: {state.settings.proModel}</span>
-          <span className="cap-chip">
-            Effort:{' '}
-            {state.settings.reasoningEffort === 'xhigh'
-              ? 'EXTRA HIGH'
-              : (state.settings.reasoningEffort || 'auto').toUpperCase()}
-          </span>
+          {getEffortCapabilities(
+            state.settings.aiProvider || 'gemini',
+            state.settings.fastModel,
+            state.settings.proModel
+          ).supported && (
+            <span className="cap-chip">
+              Effort:{' '}
+              {state.settings.reasoningEffort === 'xhigh'
+                ? 'EXTRA HIGH'
+                : (state.settings.reasoningEffort || 'auto').toUpperCase()}
+            </span>
+          )}
           <span className="cap-chip">
             Key: {state.settings.hasApiKey ? state.settings.apiKeyMasked : 'Not configured'}
           </span>

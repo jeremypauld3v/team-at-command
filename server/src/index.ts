@@ -123,6 +123,15 @@ app.post('/api/projects/:id/resume', (req, res) => {
   }
 });
 
+// Stop / Cancel Active Stage on Project
+app.post('/api/projects/:id/cancel', (req, res) => {
+  try {
+    res.json(engine.cancelProject(req.params.id));
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : 'Project not found' });
+  }
+});
+
 // Direct Follow-Up Iteration on Existing Project
 app.post('/api/projects/:id/followup', async (req, res) => {
   try {

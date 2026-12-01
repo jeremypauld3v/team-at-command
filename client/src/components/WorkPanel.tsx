@@ -22,6 +22,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Square,
   Terminal,
   Trash2,
   UserPlus,
@@ -51,6 +52,8 @@ interface WorkPanelProps {
   onChangeTab: (tab: PanelTab) => void;
   onSelectProject: (projectId: string) => Promise<void>;
   onOpenProjects: () => void;
+  onRetryProject?: (projectId: string) => Promise<void>;
+  onCancelProject?: (projectId: string) => Promise<void>;
   onResolveApproval: (id: string, decision: 'approve' | 'revise', note?: string) => Promise<void>;
   onSaveWorkspaceFile: (projectId: string, path: string, content: string) => Promise<void>;
   onRunWorkspaceTests: (projectId: string) => Promise<void>;
@@ -85,6 +88,8 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
   onChangeTab,
   onSelectProject,
   onOpenProjects,
+  onRetryProject,
+  onCancelProject,
   onResolveApproval,
   onSaveWorkspaceFile,
   onRunWorkspaceTests,
@@ -906,9 +911,31 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
                               >
                                 {agent?.name ?? 'Unassigned'} · {agent?.role}
                               </button>
-                              <span className={`status-tag tag-${task.status}`}>
-                                {task.status.replace(/_/g, ' ')}
-                              </span>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                {task.status === 'needs_boss_input' && activeProject && onRetryProject && (
+                                  <button
+                                    type="button"
+                                    className="btn-primary-sm"
+                                    style={{ padding: '4px 9px', fontSize: '0.7rem' }}
+                                    onClick={() => void onRetryProject(activeProject.id)}
+                                  >
+                                    <RotateCcw size={12} /> Retry
+                                  </button>
+                                )}
+                                {task.status === 'in_progress' && activeProject && onCancelProject && (
+                                  <button
+                                    type="button"
+                                    className="btn-secondary-sm"
+                                    style={{ padding: '4px 9px', fontSize: '0.7rem' }}
+                                    onClick={() => void onCancelProject(activeProject.id)}
+                                  >
+                                    <Square size={11} /> Stop
+                                  </button>
+                                )}
+                                <span className={`status-tag tag-${task.status}`}>
+                                  {task.status.replace(/_/g, ' ')}
+                                </span>
+                              </div>
                             </div>
                           </div>
                         </div>

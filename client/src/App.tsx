@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Briefcase,
   Building2,
   ChevronDown,
@@ -14,7 +15,9 @@ import {
   Plug,
   Plus,
   Rocket,
+  RotateCcw,
   Sparkles,
+  Square,
   Users,
 } from 'lucide-react';
 import type { BlueprintId, CompanyStateSnapshot } from '../../shared/types';
@@ -68,6 +71,41 @@ export function App() {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3600);
   };
+
+  // Hold Screen Wake Lock while any AI stage is actively running so Android does not drop Wi-Fi mid-generation
+  const hasRunningStages = Boolean(state?.tasks?.some((t) => t.status === 'in_progress'));
+  useEffect(() => {
+    if (!hasRunningStages) return;
+    let sentinel: { release?: () => Promise<void> } | null = null;
+    let cancelled = false;
+    const requestLock = async () => {
+      try {
+        const nav = navigator as unknown as {
+          wakeLock?: { request: (type: 'screen') => Promise<{ release?: () => Promise<void> }> };
+        };
+        if (nav.wakeLock?.request && document.visibilityState === 'visible') {
+          sentinel = await nav.wakeLock.request('screen');
+          if (cancelled && sentinel?.release) {
+            await sentinel.release();
+          }
+        }
+      } catch {
+        // Wake Lock optional on unsupported environments
+      }
+    };
+    void requestLock();
+    const onVis = () => {
+      if (document.visibilityState === 'visible' && !cancelled) {
+        void requestLock();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVis);
+      void sentinel?.release?.().catch(() => {});
+    };
+  }, [hasRunningStages]);
 
   // Keep command bar smartly aligned with active project lifecycle without overriding manual "+ New" clicks
   useEffect(() => {
@@ -303,6 +341,43 @@ export function App() {
     notify('Project deleted.');
   };
 
+  const handleRetryProject = async (projectId: string) => {
+    try {
+      const snap = await tacApi.resumeProject(projectId);
+      setState(snap);
+      notify('Retrying blocked stage...');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Retry failed');
+    }
+  };
+
+  const handleCancelProject = async (projectId: string) => {
+    try {
+      const snap = await tacApi.cancelProject(projectId);
+      setState(snap);
+      notify('Stopped running stage. Tap Retry anytime to resume.');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not stop stage');
+    }
+  };
+
+  const activeBlockedTask = activeProject
+    ? state.tasks.find((t) => t.projectId === activeProject.id && t.status === 'needs_boss_input') ?? null
+    : null;
+  const activeRunningTask = activeProject
+    ? state.tasks.find((t) => t.projectId === activeProject.id && t.status === 'in_progress') ?? null
+    : null;
+  const activeBlockedMessage = activeBlockedTask
+    ? state.activity.find(
+        (evt) =>
+          evt.type === 'guardrail' &&
+          (!activeProject || evt.message.includes(activeProject.title.slice(0, 18)))
+      )?.message ?? `Stage "${activeBlockedTask.title}" stopped.`
+    : null;
+  const activeRunningAgent = activeRunningTask
+    ? state.agents.find((a) => a.id === activeRunningTask.assigneeId) ?? null
+    : null;
+
   const handleExportBackup = async () => {
     const payload = await tacApi.exportBackup();
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -510,6 +585,43 @@ export function App() {
           </div>
 
           <div className="command-dock">
+            {activeProject && activeBlockedTask && (
+              <div className="stage-alert-bar" role="alert">
+                <div className="stage-alert-text">
+                  <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>{activeBlockedMessage}</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn-primary-sm"
+                  style={{ padding: '5px 10px', fontSize: '0.73rem', flexShrink: 0 }}
+                  onClick={() => void handleRetryProject(activeProject.id)}
+                >
+                  <RotateCcw size={13} /> Retry Stage
+                </button>
+              </div>
+            )}
+
+            {activeProject && !activeBlockedTask && activeRunningTask && (
+              <div className="stage-running-bar">
+                <span className="stage-running-label">
+                  <span className="proj-status-dot proj-st-running" />
+                  <span>
+                    {activeRunningAgent?.name ?? 'Team'}:{' '}
+                    {activeRunningAgent?.speech || activeRunningTask.title}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  className="btn-secondary-sm"
+                  style={{ padding: '3px 8px', fontSize: '0.7rem', flexShrink: 0 }}
+                  onClick={() => void handleCancelProject(activeProject.id)}
+                >
+                  <Square size={10} /> Stop
+                </button>
+              </div>
+            )}
+
             {activeProject && (
               <div className="command-meta-bar">
                 <button
@@ -613,6 +725,8 @@ export function App() {
             }}
             onSelectProject={handleSelectProject}
             onOpenProjects={() => setShowProjects(true)}
+            onRetryProject={handleRetryProject}
+            onCancelProject={handleCancelProject}
             onResolveApproval={async (id, decision, note) => {
               const snap = await tacApi.resolveApproval(id, decision, note);
               setState(snap);

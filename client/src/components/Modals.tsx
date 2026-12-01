@@ -21,7 +21,7 @@ import type {
   CompanyStateSnapshot,
   ReasoningEffort,
 } from '../../../shared/types';
-import { AI_PROVIDERS, AI_PROVIDER_LIST } from '../../../shared/aiProviders';
+import { AI_PROVIDERS, AI_PROVIDER_LIST, getEffortCapabilities } from '../../../shared/aiProviders';
 import { MarkdownView } from './MarkdownView';
 
 /* ================= CONFERENCE ROOM STANDUP MODAL ================= */
@@ -319,14 +319,6 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
-const EFFORT_OPTIONS: Array<{ id: ReasoningEffort; label: string; hint: string }> = [
-  { id: 'auto', label: 'Auto', hint: 'Default' },
-  { id: 'low', label: 'Low', hint: 'Fast' },
-  { id: 'medium', label: 'Medium', hint: 'Balanced' },
-  { id: 'high', label: 'High', hint: 'Deep' },
-  { id: 'xhigh', label: 'Extra High', hint: 'Max (Neon)' },
-];
-
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   onSave,
@@ -358,6 +350,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const spec = AI_PROVIDERS[aiProvider];
   const savedProviderKey = settings.providerKeys?.[aiProvider];
+  const effortCaps = getEffortCapabilities(aiProvider, fastModel, proModel);
+
+  useEffect(() => {
+    if (!effortCaps.supported) {
+      if (reasoningEffort !== 'auto') setReasoningEffort('auto');
+      return;
+    }
+    const allowed = new Set(effortCaps.options.map((o) => o.id));
+    if (!allowed.has(reasoningEffort)) {
+      setReasoningEffort(allowed.has('high') ? 'high' : 'auto');
+    }
+  }, [aiProvider, fastModel, proModel, effortCaps.supported, reasoningEffort]);
 
   const handleSelectProvider = (next: AiProviderId) => {
     setAiProvider(next);
@@ -609,23 +613,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           <div className="mini-field">
             <span>Reasoning / Thinking Effort</span>
-            <div className="effort-grid" role="group" aria-label="Reasoning Effort">
-              {EFFORT_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  className={`effort-btn ${reasoningEffort === opt.id ? 'active' : ''}`}
-                  onClick={() => setReasoningEffort(opt.id)}
+            {effortCaps.supported ? (
+              <>
+                <div
+                  className="effort-grid"
+                  data-count={effortCaps.options.length}
+                  role="group"
+                  aria-label="Reasoning Effort"
                 >
-                  <strong>{opt.label}</strong>
-                  <small>{opt.hint}</small>
-                </button>
-              ))}
-            </div>
-            <p className="connect-sub" style={{ marginTop: 3 }}>
-              Controls thinking depth (Gemini thinkingLevel, OpenAI/OpenRouter reasoning effort,
-              Claude extended thinking).
-            </p>
+                  {effortCaps.options.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`effort-btn ${reasoningEffort === opt.id ? 'active' : ''}`}
+                      onClick={() => setReasoningEffort(opt.id)}
+                    >
+                      <strong>{opt.label}</strong>
+                      <small>{opt.hint}</small>
+                    </button>
+                  ))}
+                </div>
+                <p className="connect-sub" style={{ marginTop: 3 }}>
+                  {effortCaps.description}
+                </p>
+              </>
+            ) : (
+              <div className="effort-unsupported-note">{effortCaps.description}</div>
+            )}
           </div>
 
           <div className="ai-test-row">

@@ -578,6 +578,28 @@ export class CompanyEngine {
     return this.getSnapshot();
   }
 
+  cancelProject(projectId: string): CompanyStateSnapshot {
+    const found = this.state.projects.find((p) => p.id === projectId);
+    if (!found) throw new Error('Project not found.');
+    this.runningProjectIds.delete(projectId);
+    if (found.status === 'active') found.status = 'paused_approval';
+    for (const t of this.state.tasks) {
+      if (t.projectId === projectId && t.status === 'in_progress') {
+        t.status = 'needs_boss_input';
+        t.updatedAt = new Date().toISOString();
+        const ag = this.state.agents.find((a) => a.id === t.assigneeId);
+        if (ag) {
+          ag.status = 'idle';
+          ag.carryingItem = null;
+          ag.speech = 'Paused by Boss — tap Retry anytime.';
+        }
+      }
+    }
+    this.pushActivity(null, 'Boss', 'guardrail', `[${found.title}] Stopped running stage.`);
+    this.broadcast();
+    return this.getSnapshot();
+  }
+
   deleteProject(projectId: string): CompanyStateSnapshot {
     this.runningProjectIds.delete(projectId);
     this.state.projects = this.state.projects.filter((p) => p.id !== projectId);

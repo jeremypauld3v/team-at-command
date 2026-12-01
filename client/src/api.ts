@@ -194,6 +194,14 @@ export const tacApi = {
     });
   },
 
+  cancelProject: async (projectId: string) => {
+    await ensureReady();
+    if (activeMode === 'standalone') return mobileEngine.cancelProject(projectId);
+    return serverRequest<CompanyStateSnapshot>(`/api/projects/${projectId}/cancel`, {
+      method: 'POST',
+    });
+  },
+
   getStorageStats: async () => {
     await ensureReady();
     return mobileEngine.getStorageStats();

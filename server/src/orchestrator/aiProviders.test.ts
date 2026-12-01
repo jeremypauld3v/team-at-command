@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AgentRunner, callAiProvider, type FetchLike } from './AgentRunner.js';
 import { estimateTokenCost, maskApiKey } from './Guardrails.js';
+import { getEffortCapabilities } from '../../../shared/aiProviders.js';
 
 function mockJsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -274,4 +275,37 @@ test('callAiProvider forwards provider-native reasoningEffort for Claude, OpenRo
     }
   );
   assert.deepEqual(openRouterXHigh.reasoning, { effort: 'xhigh' });
+});
+
+test('getEffortCapabilities dynamically adapts options to selected provider and models', () => {
+  const g4 = getEffortCapabilities('gemini', 'gemini-4-hydrogen', 'gemini-4-neon');
+  assert.equal(g4.supported, true);
+  assert.deepEqual(
+    g4.options.map((o) => o.id),
+    ['auto', 'low', 'medium', 'high', 'xhigh']
+  );
+
+  const g3 = getEffortCapabilities('gemini', 'gemini-3.8-flash', 'gemini-3.5-flash');
+  assert.equal(g3.supported, true);
+  assert.deepEqual(
+    g3.options.map((o) => o.id),
+    ['auto', 'low', 'medium', 'high']
+  );
+
+  const ollamaStandard = getEffortCapabilities('ollama', 'qwen2.5-coder:7b', 'qwen2.5-coder:14b');
+  assert.equal(ollamaStandard.supported, false);
+
+  const ollamaReasoner = getEffortCapabilities('ollama', 'qwen2.5-coder:7b', 'deepseek-r1:14b');
+  assert.equal(ollamaReasoner.supported, true);
+  assert.deepEqual(
+    ollamaReasoner.options.map((o) => o.id),
+    ['auto', 'low', 'medium', 'high']
+  );
+
+  const gpt4 = getEffortCapabilities('openai', 'gpt-4.1-mini', 'gpt-4.1');
+  assert.equal(gpt4.supported, false);
+
+  const gpt5 = getEffortCapabilities('openai', 'gpt-4.1-mini', 'gpt-5');
+  assert.equal(gpt5.supported, true);
+  assert.equal(gpt5.options.some((o) => o.id === 'xhigh'), true);
 });
