@@ -48,11 +48,32 @@ export function App() {
   const [showStandup, setShowStandup] = useState(false);
   const [showHire, setShowHire] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
 
   const notify = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3600);
   };
+
+  // Detect mobile soft keyboard via visualViewport so bottom chrome folds cleanly with zero overlap
+  useEffect(() => {
+    const vv = window.visualViewport;
+    const baseHeight = window.innerHeight;
+    const onResize = () => {
+      if (window.innerWidth > 960) {
+        setKeyboardOpen(false);
+        return;
+      }
+      const curH = vv ? vv.height : window.innerHeight;
+      setKeyboardOpen(curH < Math.max(460, baseHeight * 0.76));
+    };
+    vv?.addEventListener('resize', onResize);
+    window.addEventListener('resize', onResize);
+    return () => {
+      vv?.removeEventListener('resize', onResize);
+      window.removeEventListener('resize', onResize);
+    };
+  }, []);
 
   // Register lightweight PWA service worker safely on http(s) origins
   useEffect(() => {
@@ -235,7 +256,7 @@ export function App() {
   };
 
   return (
-    <div className="tac-shell">
+    <div className={`tac-shell ${keyboardOpen ? 'keyboard-open' : ''}`}>
       {/* CLEAN STUDIO HEADER (No Corporate Bloat, No RPG Gimmicks) */}
       <header className="tac-header">
         <div className="brand-group">
@@ -245,7 +266,9 @@ export function App() {
               className={`bp-btn ${state.company.blueprintId === 'software-dev' ? 'active' : ''}`}
               onClick={() => handleSwitchBlueprint('software-dev')}
             >
-              <Code2 size={14} /> <span>Dev Studio</span>
+              <Code2 size={14} />
+              <span className="bp-label-full">Dev Studio</span>
+              <span className="bp-label-short">Dev</span>
             </button>
             <button
               type="button"
@@ -390,8 +413,17 @@ export function App() {
                 id="boss-goal-input"
                 type="text"
                 className="command-input"
-                placeholder="Command your AI company (English or Taglish)..."
+                placeholder="Command your team..."
                 value={goalInput}
+                onFocus={() => {
+                  if (window.innerWidth <= 960) setKeyboardOpen(true);
+                }}
+                onBlur={() => {
+                  window.setTimeout(() => {
+                    const vv = window.visualViewport;
+                    if (!vv || vv.height >= window.innerHeight * 0.78) setKeyboardOpen(false);
+                  }, 120);
+                }}
                 onChange={(e) => setGoalInput(e.target.value)}
               />
               <button
@@ -410,7 +442,7 @@ export function App() {
                 disabled={launching || !goalInput.trim()}
               >
                 <Rocket size={16} />
-                <span>{launching ? 'Briefing...' : 'Command Team'}</span>
+                <span className="launch-label">{launching ? 'Briefing...' : 'Command Team'}</span>
               </button>
             </form>
           </div>

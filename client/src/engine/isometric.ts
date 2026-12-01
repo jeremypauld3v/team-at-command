@@ -10,13 +10,13 @@ export interface ScreenPoint {
 
 export type FacingDir = 'se' | 'sw' | 'ne' | 'nw';
 
-export const ISO_WORLD_W = 920;
-export const ISO_WORLD_H = 580;
+export const ISO_WORLD_W = 740;
+export const ISO_WORLD_H = 490;
 
 export const TILE_W = 54;
 export const TILE_H = 27;
-export const ORIGIN_X = 436;
-export const ORIGIN_Y = 140;
+export const ORIGIN_X = 346;
+export const ORIGIN_Y = 100;
 
 export const GRID_COLS = 14;
 export const GRID_ROWS = 12;

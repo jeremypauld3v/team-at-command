@@ -24,6 +24,7 @@ import {
 import {
   buildIsoFurnitureDrawables,
   drawIsoCharacter,
+  drawIsoCharacterOverlay,
   drawIsoStudioFloorAndWalls,
   getThemePalette,
   type DepthDrawable,
@@ -349,10 +350,9 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
       const canvas = canvasRef.current;
       const container = containerRef.current;
       if (canvas && container) {
-        const rect = container.getBoundingClientRect();
-        const dpr = window.devicePixelRatio || 1;
-        const w = Math.max(300, Math.floor(rect.width));
-        const h = Math.max(240, Math.floor(rect.height));
+        const dpr = Math.min(3, window.devicePixelRatio || 1);
+        const w = Math.max(200, container.clientWidth);
+        const h = Math.max(110, container.clientHeight);
         if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
           canvas.width = Math.floor(w * dpr);
           canvas.height = Math.floor(h * dpr);
@@ -411,6 +411,7 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
             p.theme,
             now
           );
+          const overlays: Array<() => void> = [];
 
           const bossWalking = stepActor(bossRef.current, dt, 3.2);
           const bp = bossRef.current.pos;
@@ -430,9 +431,24 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
                 isWalking: bossWalking,
                 isSelected: false,
                 isBoss: true,
+                skipOverlay: true,
                 time: now,
               }),
           });
+          overlays.push(() =>
+            drawIsoCharacterOverlay(ctx, {
+              id: 'boss',
+              name: 'You',
+              gx: bp.gx,
+              gy: bp.gy,
+              status: p.standupActive ? 'meeting' : 'idle',
+              jumpProgress: bossRef.current.jump,
+              isWalking: bossWalking,
+              isSelected: false,
+              isBoss: true,
+              time: now,
+            })
+          );
 
           for (const agent of p.agents) {
             const actor = actorsRef.current.get(agent.id);
@@ -466,14 +482,35 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
                   jumpProgress: actor.jump,
                   isWalking: walking,
                   isSelected: agent.id === p.selectedAgentId,
+                  skipOverlay: true,
                   time: now,
                 }),
             });
+            overlays.push(() =>
+              drawIsoCharacterOverlay(ctx, {
+                id: agent.id,
+                name: agent.name,
+                gx: ap.gx,
+                gy: ap.gy,
+                status: agent.status,
+                speech: agent.speech,
+                progress: agent.progress,
+                jumpProgress: actor.jump,
+                isWalking: walking,
+                isSelected: agent.id === p.selectedAgentId,
+                time: now,
+              })
+            );
           }
 
           drawables.sort((a, b) => a.depth - b.depth);
           for (const item of drawables) {
             item.draw(ctx);
+          }
+
+          // 2.5 Character Name Pills, Progress Bars & Speech Bubbles (always above desks!)
+          for (const drawOverlay of overlays) {
+            drawOverlay();
           }
 
           // 3. Particles (Dust, Code Sparks, Confetti)

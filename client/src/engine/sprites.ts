@@ -5,6 +5,7 @@ import {
   GRID_COLS,
   GRID_ROWS,
   gridToIso,
+  ISO_WORLD_W,
   type FacingDir,
   type GridPoint,
 } from './isometric';
@@ -692,6 +693,7 @@ export function drawIsoCharacter(
     isWalking: boolean;
     isSelected: boolean;
     isBoss?: boolean;
+    skipOverlay?: boolean;
     time: number;
   }
 ) {
@@ -1048,6 +1050,68 @@ export function drawIsoCharacter(
 
   ctx.restore();
 
+  if (params.skipOverlay) return;
+  drawIsoCharacterOverlay(ctx, {
+    id,
+    name,
+    gx,
+    gy,
+    status,
+    speech,
+    progress,
+    jumpProgress,
+    isWalking,
+    isSelected,
+    isBoss,
+    time,
+  });
+}
+
+export function drawIsoCharacterOverlay(
+  ctx: CanvasRenderingContext2D,
+  params: {
+    id?: string;
+    name: string;
+    gx: number;
+    gy: number;
+    status: AgentProfile['status'];
+    speech?: string;
+    progress?: number;
+    jumpProgress?: number;
+    isWalking: boolean;
+    isSelected: boolean;
+    isBoss?: boolean;
+    time: number;
+  }
+) {
+  const {
+    id = 'bot',
+    name,
+    gx,
+    gy,
+    status,
+    speech,
+    progress = 0,
+    jumpProgress = 0,
+    isWalking,
+    isSelected,
+    isBoss = false,
+    time,
+  } = params;
+
+  const p = gridToIso(gx, gy, 0);
+  const seed = (id.charCodeAt(0) * 173 + id.length * 41) % 3000;
+  const jumpOffset = jumpProgress > 0 ? Math.sin(jumpProgress * Math.PI) * 15 : 0;
+  const walkPhase = time * 0.017 + seed;
+  const bob = isWalking
+    ? Math.abs(Math.sin(walkPhase)) * -5
+    : status === 'working'
+      ? Math.sin(time * 0.015 + seed) * -1.4
+      : Math.sin(time * 0.004 + seed) * -1.1;
+  const by = Math.round(-31 + bob);
+  const x = p.x;
+  const y = p.y;
+
   // 8. Floating Emote / Progress Bar
   const headTop = y - jumpOffset + by - 15;
   const floatY = Math.sin(time * 0.008 + seed) * 2.4;
@@ -1106,7 +1170,7 @@ export function drawIsoCharacter(
     const txt = speech.length > 26 ? `${speech.slice(0, 25)}…` : speech;
     ctx.font = '700 10px "Space Grotesk", "Plus Jakarta Sans", sans-serif';
     const tw = Math.min(182, Math.max(76, ctx.measureText(txt).width + 16));
-    const rx = Math.max(8, Math.min(912 - tw, x - tw / 2));
+    const rx = Math.max(8, Math.min(ISO_WORLD_W - 8 - tw, x - tw / 2));
     const ry = Math.max(8, headTop - 40);
     ctx.fillStyle = '#fffbf2';
     ctx.strokeStyle = INK;
@@ -1120,12 +1184,12 @@ export function drawIsoCharacter(
     ctx.fillText(txt, rx + tw / 2, ry + 14);
   }
 
-  // Clean Name Pill under feet
+  // Clean Name Pill under feet (always visible on top of desks!)
   ctx.font = '700 9.5px "Space Grotesk", "Plus Jakarta Sans", sans-serif';
   const label = isBoss ? '👑 You (CEO)' : name;
   const nw = ctx.measureText(label).width + 14;
-  ctx.fillStyle = isBoss ? '#f59e0b' : isSelected ? '#14b8a6' : 'rgba(24, 19, 16, 0.88)';
-  ctx.strokeStyle = isBoss ? '#fef08a' : isSelected ? '#99f6e4' : 'rgba(90, 74, 62, 0.8)';
+  ctx.fillStyle = isBoss ? '#f59e0b' : isSelected ? '#14b8a6' : 'rgba(24, 19, 16, 0.9)';
+  ctx.strokeStyle = isBoss ? '#fef08a' : isSelected ? '#99f6e4' : 'rgba(90, 74, 62, 0.85)';
   ctx.lineWidth = 1.2;
   ctx.beginPath();
   ctx.roundRect(x - nw / 2, y + 6.5, nw, 15.5, 4.8);
