@@ -512,10 +512,13 @@ function buildMobileGeminiThinkingConfig(
 ): Record<string, unknown> | undefined {
   if (!effort || effort === 'auto') return undefined;
   if (/gemini-(3|4)/i.test(model)) {
-    return { thinkingLevel: effort.toUpperCase() };
+    return { thinkingLevel: effort === 'xhigh' ? 'EXTRA_HIGH' : effort.toUpperCase() };
   }
   if (/gemini-2\.5/i.test(model)) {
-    return { thinkingBudget: effort === 'low' ? 1024 : effort === 'medium' ? 4096 : 12288 };
+    return {
+      thinkingBudget:
+        effort === 'low' ? 1024 : effort === 'medium' ? 4096 : effort === 'high' ? 12288 : 24576,
+    };
   }
   return undefined;
 }
@@ -537,19 +540,24 @@ async function callDirectAiProvider(params: {
   const base = (params.customBaseUrl || spec.defaultBaseUrl).replace(/\/+$/, '');
   const effort = params.reasoningEffort && params.reasoningEffort !== 'auto' ? params.reasoningEffort : undefined;
   const baseMax = params.maxTokens ?? 2048;
-  const maxTokens = effort === 'high' ? Math.max(baseMax, 8192) : baseMax;
+  const maxTokens =
+    effort === 'xhigh'
+      ? Math.max(baseMax, 16384)
+      : effort === 'high'
+        ? Math.max(baseMax, 8192)
+        : baseMax;
 
   if (params.provider === 'gemini') {
     const url = `${base}/v1beta/models/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(params.apiKey.trim())}`;
     const thinkingConfig = buildMobileGeminiThinkingConfig(params.model, effort);
 
-    const postGemini = async (withThinking: boolean) => {
+    const postGemini = async (customThinking?: Record<string, unknown>) => {
       const generationConfig: Record<string, unknown> = {
         temperature: 0.4,
         maxOutputTokens: maxTokens,
       };
-      if (withThinking && thinkingConfig) {
-        generationConfig.thinkingConfig = thinkingConfig;
+      if (customThinking) {
+        generationConfig.thinkingConfig = customThinking;
       }
       return fetch(url, {
         method: 'POST',
@@ -562,9 +570,12 @@ async function callDirectAiProvider(params: {
       });
     };
 
-    let res = await postGemini(Boolean(thinkingConfig));
+    let res = await postGemini(thinkingConfig);
+    if (!res.ok && res.status === 400 && effort === 'xhigh') {
+      res = await postGemini(buildMobileGeminiThinkingConfig(params.model, 'high'));
+    }
     if (!res.ok && res.status === 400 && thinkingConfig) {
-      res = await postGemini(false);
+      res = await postGemini(undefined);
     }
 
     const data = await res.json().catch(() => ({}));
@@ -588,7 +599,8 @@ async function callDirectAiProvider(params: {
     const supportsThinking = Boolean(
       effort && /claude-(3-7|sonnet-4|opus-4|haiku-4)/i.test(params.model)
     );
-    const budgetTokens = effort === 'low' ? 1024 : effort === 'medium' ? 4096 : 10240;
+    const budgetTokens =
+      effort === 'low' ? 1024 : effort === 'medium' ? 4096 : effort === 'high' ? 10240 : 20480;
 
     const postAnthropic = async (useThinking: boolean) => {
       const body: Record<string, unknown> = {
@@ -639,7 +651,7 @@ async function callDirectAiProvider(params: {
     headers['X-Title'] = 'TeamAtCommand Mobile';
   }
 
-  const postOpenAiCompat = async (includeEffort: boolean) => {
+  const postOpenAiCompat = async (effortToSend?: 'low' | 'medium' | 'high' | 'xhigh') => {
     const body: Record<string, unknown> = {
       model: params.model,
       max_tokens: maxTokens,
@@ -649,11 +661,11 @@ async function callDirectAiProvider(params: {
         { role: 'user', content: params.userPrompt },
       ],
     };
-    if (includeEffort && effort) {
+    if (effortToSend) {
       if (params.provider === 'openrouter') {
-        body.reasoning = { effort };
+        body.reasoning = { effort: effortToSend };
       } else if (/(^o[134]|gpt-5|reasoner|r1|qwq|qwen3|gpt-oss)/i.test(params.model)) {
-        body.reasoning_effort = effort;
+        body.reasoning_effort = effortToSend;
       }
     }
     return fetch(`${base}/chat/completions`, {
@@ -663,9 +675,12 @@ async function callDirectAiProvider(params: {
     });
   };
 
-  let res = await postOpenAiCompat(Boolean(effort));
+  let res = await postOpenAiCompat(effort);
+  if (!res.ok && res.status === 400 && effort === 'xhigh') {
+    res = await postOpenAiCompat('high');
+  }
   if (!res.ok && res.status === 400 && effort) {
-    res = await postOpenAiCompat(false);
+    res = await postOpenAiCompat(undefined);
   }
 
   const data = await res.json().catch(() => ({}));
@@ -746,7 +761,7 @@ class MobileLocalEngine {
       snap.settings.mode = 'live';
       if (
         !snap.settings.reasoningEffort ||
-        !['auto', 'low', 'medium', 'high'].includes(snap.settings.reasoningEffort)
+        !['auto', 'low', 'medium', 'high', 'xhigh'].includes(snap.settings.reasoningEffort)
       ) {
         snap.settings.reasoningEffort = 'auto';
       }
@@ -1316,7 +1331,7 @@ class MobileLocalEngine {
     if (patch.proModel) s.proModel = patch.proModel.trim();
     if (
       patch.reasoningEffort &&
-      ['auto', 'low', 'medium', 'high'].includes(patch.reasoningEffort)
+      ['auto', 'low', 'medium', 'high', 'xhigh'].includes(patch.reasoningEffort)
     ) {
       s.reasoningEffort = patch.reasoningEffort;
     }

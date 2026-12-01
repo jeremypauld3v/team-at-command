@@ -289,7 +289,10 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
           <span className="cap-chip">Fast: {state.settings.fastModel}</span>
           <span className="cap-chip">Pro: {state.settings.proModel}</span>
           <span className="cap-chip">
-            Effort: {(state.settings.reasoningEffort || 'auto').toUpperCase()}
+            Effort:{' '}
+            {state.settings.reasoningEffort === 'xhigh'
+              ? 'EXTRA HIGH'
+              : (state.settings.reasoningEffort || 'auto').toUpperCase()}
           </span>
           <span className="cap-chip">
             Key: {state.settings.hasApiKey ? state.settings.apiKeyMasked : 'Not configured'}

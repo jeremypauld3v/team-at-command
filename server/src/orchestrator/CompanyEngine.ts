@@ -126,7 +126,7 @@ export class CompanyEngine {
     const spec = AI_PROVIDERS[s.aiProvider];
     if (!s.fastModel) s.fastModel = spec.defaultFastModel;
     if (!s.proModel) s.proModel = spec.defaultProModel;
-    if (!s.reasoningEffort || !['auto', 'low', 'medium', 'high'].includes(s.reasoningEffort)) {
+    if (!s.reasoningEffort || !['auto', 'low', 'medium', 'high', 'xhigh'].includes(s.reasoningEffort)) {
       s.reasoningEffort = 'auto';
     }
     s.providerKeys = this.buildPublicProviderKeys();
@@ -403,7 +403,7 @@ export class CompanyEngine {
     if (patch.proModel?.trim()) this.state.settings.proModel = patch.proModel.trim();
     if (
       patch.reasoningEffort &&
-      ['auto', 'low', 'medium', 'high'].includes(patch.reasoningEffort)
+      ['auto', 'low', 'medium', 'high', 'xhigh'].includes(patch.reasoningEffort)
     ) {
       this.state.settings.reasoningEffort = patch.reasoningEffort;
     }

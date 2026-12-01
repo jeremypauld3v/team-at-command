@@ -3274,8 +3274,18 @@ button.roster-chip.selected {
 
 .effort-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 6px;
+}
+
+@media (max-width: 560px) {
+  .effort-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .effort-grid .effort-btn:nth-child(5) {
+    grid-column: span 2;
+  }
 }
 
 .effort-btn {

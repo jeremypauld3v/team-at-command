@@ -168,7 +168,7 @@ export interface ProviderKeyStatus {
   masked: string;
 }
 
-export type ReasoningEffort = 'auto' | 'low' | 'medium' | 'high';
+export type ReasoningEffort = 'auto' | 'low' | 'medium' | 'high' | 'xhigh';
 
 export interface CompanySettings {
   mode: 'live';

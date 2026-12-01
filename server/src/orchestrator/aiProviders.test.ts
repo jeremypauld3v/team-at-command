@@ -251,4 +251,27 @@ test('callAiProvider forwards provider-native reasoningEffort for Claude, OpenRo
     }
   );
   assert.equal(openAiBody.reasoning_effort, 'low');
+
+  let openRouterXHigh: Record<string, unknown> = {};
+  await callAiProvider(
+    {
+      provider: 'openrouter',
+      apiKey: 'sk-or-test',
+      model: 'google/gemini-4-neon',
+      systemInstruction: 'Arch',
+      prompt: 'Design',
+      temperature: 0.3,
+      maxOutputTokens: 2048,
+      timeoutMs: 5000,
+      reasoningEffort: 'xhigh',
+    },
+    async (_url, init) => {
+      openRouterXHigh = JSON.parse(String(init?.body || '{}'));
+      return mockJsonResponse({
+        choices: [{ message: { content: 'OK' } }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+      });
+    }
+  );
+  assert.deepEqual(openRouterXHigh.reasoning, { effort: 'xhigh' });
 });

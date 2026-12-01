@@ -125,17 +125,20 @@ export interface ProviderCallResult {
 function buildGeminiThinkingConfig(model: string, effort?: ReasoningEffort): Record<string, unknown> | undefined {
   if (!effort || effort === 'auto') return undefined;
   if (/gemini-(3|4)/i.test(model)) {
-    return { thinkingLevel: effort.toUpperCase() };
+    return { thinkingLevel: effort === 'xhigh' ? 'EXTRA_HIGH' : effort.toUpperCase() };
   }
   if (/gemini-2\.5/i.test(model)) {
-    return { thinkingBudget: effort === 'low' ? 1024 : effort === 'medium' ? 4096 : 12288 };
+    return {
+      thinkingBudget:
+        effort === 'low' ? 1024 : effort === 'medium' ? 4096 : effort === 'high' ? 12288 : 24576,
+    };
   }
   return undefined;
 }
 
 /**
  * Unified multi-AI completion adapter supporting:
- * - Google Gemini (@google/genai) with native thinkingLevel / thinkingBudget
+ * - Google Gemini (@google/genai) with native thinkingLevel (LOW/MEDIUM/HIGH/EXTRA_HIGH) / thinkingBudget
  * - Anthropic Claude (Messages REST API) with extended thinking
  * - OpenAI, OpenRouter, DeepSeek, & Local Ollama / LM Studio with reasoning_effort / reasoning
  */
@@ -147,20 +150,26 @@ export async function callAiProvider(
   const baseUrl = (params.baseUrl?.trim() || spec.defaultBaseUrl).replace(/\/+$/, '');
   const effort = params.reasoningEffort && params.reasoningEffort !== 'auto' ? params.reasoningEffort : undefined;
   const effectiveMaxTokens =
-    effort === 'high' ? Math.max(params.maxOutputTokens, 8192) : params.maxOutputTokens;
+    effort === 'xhigh'
+      ? Math.max(params.maxOutputTokens, 16384)
+      : effort === 'high'
+        ? Math.max(params.maxOutputTokens, 8192)
+        : params.maxOutputTokens;
+  const effectiveTimeoutMs =
+    effort === 'xhigh' ? Math.max(params.timeoutMs, 180_000) : params.timeoutMs;
 
   // 1. GOOGLE GEMINI
   if (params.provider === 'gemini') {
     const ai = new GoogleGenAI({ apiKey: params.apiKey.trim() });
     const thinkingConfig = buildGeminiThinkingConfig(params.model, effort);
-    const callGemini = async (withThinking: boolean) => {
+    const callGemini = async (customThinking?: Record<string, unknown>) => {
       const cfg: Record<string, unknown> = {
         systemInstruction: params.systemInstruction,
         temperature: params.temperature,
         maxOutputTokens: effectiveMaxTokens,
       };
-      if (withThinking && thinkingConfig) {
-        cfg.thinkingConfig = thinkingConfig;
+      if (customThinking) {
+        cfg.thinkingConfig = customThinking;
       }
       return withTimeout(
         ai.models.generateContent({
@@ -168,18 +177,26 @@ export async function callAiProvider(
           contents: params.prompt,
           config: cfg,
         }),
-        params.timeoutMs,
+        effectiveTimeoutMs,
         `Gemini (${params.model})`
       );
     };
 
     let response;
     try {
-      response = await callGemini(Boolean(thinkingConfig));
+      response = await callGemini(thinkingConfig);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (thinkingConfig && /thinking|invalid_argument|400/i.test(msg)) {
-        response = await callGemini(false);
+        if (effort === 'xhigh') {
+          try {
+            response = await callGemini(buildGeminiThinkingConfig(params.model, 'high'));
+          } catch {
+            response = await callGemini(undefined);
+          }
+        } else {
+          response = await callGemini(undefined);
+        }
       } else {
         throw err;
       }
@@ -200,7 +217,8 @@ export async function callAiProvider(
   // 2. ANTHROPIC CLAUDE MESSAGES API
   if (params.provider === 'anthropic') {
     const supportsThinking = Boolean(effort && /claude-(3-7|sonnet-4|opus-4|haiku-4)/i.test(params.model));
-    const budgetTokens = effort === 'low' ? 1024 : effort === 'medium' ? 4096 : 10240;
+    const budgetTokens =
+      effort === 'low' ? 1024 : effort === 'medium' ? 4096 : effort === 'high' ? 10240 : 20480;
 
     const sendAnthropic = async (useThinking: boolean) => {
       const body: Record<string, unknown> = {
@@ -224,7 +242,7 @@ export async function callAiProvider(
           },
           body: JSON.stringify(body),
         }),
-        params.timeoutMs,
+        effectiveTimeoutMs,
         `Anthropic (${params.model})`
       );
     };
@@ -267,7 +285,7 @@ export async function callAiProvider(
     headers['X-Title'] = 'TeamAtCommand (TAC)';
   }
 
-  const sendOpenAiCompat = async (includeEffort: boolean) => {
+  const sendOpenAiCompat = async (effortToSend?: 'low' | 'medium' | 'high' | 'xhigh') => {
     const body: Record<string, unknown> = {
       model: params.model,
       temperature: params.temperature,
@@ -277,11 +295,11 @@ export async function callAiProvider(
         { role: 'user', content: params.prompt },
       ],
     };
-    if (includeEffort && effort) {
+    if (effortToSend) {
       if (params.provider === 'openrouter') {
-        body.reasoning = { effort };
+        body.reasoning = { effort: effortToSend };
       } else if (/(^o[134]|gpt-5|reasoner|r1|qwq|qwen3|gpt-oss)/i.test(params.model)) {
-        body.reasoning_effort = effort;
+        body.reasoning_effort = effortToSend;
       }
     }
     return withTimeout(
@@ -290,14 +308,17 @@ export async function callAiProvider(
         headers,
         body: JSON.stringify(body),
       }),
-      params.timeoutMs,
+      effectiveTimeoutMs,
       `${spec.label} (${params.model})`
     );
   };
 
-  let res = await sendOpenAiCompat(Boolean(effort));
+  let res = await sendOpenAiCompat(effort);
+  if (!res.ok && res.status === 400 && effort === 'xhigh') {
+    res = await sendOpenAiCompat('high');
+  }
   if (!res.ok && res.status === 400 && effort) {
-    res = await sendOpenAiCompat(false);
+    res = await sendOpenAiCompat(undefined);
   }
 
   const data = (await res.json().catch(() => ({}))) as {

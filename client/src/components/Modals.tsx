@@ -320,10 +320,11 @@ interface SettingsModalProps {
 }
 
 const EFFORT_OPTIONS: Array<{ id: ReasoningEffort; label: string; hint: string }> = [
-  { id: 'auto', label: 'Auto', hint: 'Model default' },
-  { id: 'low', label: 'Low', hint: 'Fast & light' },
+  { id: 'auto', label: 'Auto', hint: 'Default' },
+  { id: 'low', label: 'Low', hint: 'Fast' },
   { id: 'medium', label: 'Medium', hint: 'Balanced' },
-  { id: 'high', label: 'High', hint: 'Deep thinking' },
+  { id: 'high', label: 'High', hint: 'Deep' },
+  { id: 'xhigh', label: 'Extra High', hint: 'Max (Neon)' },
 ];
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
