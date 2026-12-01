@@ -583,7 +583,10 @@ button.roster-chip.selected {
 .panel-body {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
   padding: 14px;
 }
 
@@ -591,6 +594,9 @@ button.roster-chip.selected {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
 }
 
 /* EMPTY STATES */
@@ -767,7 +773,10 @@ button.roster-chip.selected {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  min-width: 0;
+  width: 100%;
 }
 
 .eyebrow {
@@ -783,11 +792,30 @@ button.roster-chip.selected {
   font-size: 0.96rem;
 }
 
+.docs-view {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+}
+
 .artifact-chips {
   display: flex;
   gap: 6px;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
   overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x;
+  scrollbar-width: none;
   padding-bottom: 4px;
+}
+
+.artifact-chips::-webkit-scrollbar {
+  display: none;
 }
 
 .artifact-chip {
@@ -803,6 +831,7 @@ button.roster-chip.selected {
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .artifact-chip.active {
@@ -823,17 +852,21 @@ button.roster-chip.selected {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
 }
 
 .viewer-toolbar {
   display: flex;
-  justify-content: space-between;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
-  padding: 10px 12px;
+  padding: 8px 10px;
   background: var(--bg-surface-alt);
   border-bottom: 1px solid var(--border-warm);
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
 }
 
 .viewer-meta {
@@ -848,20 +881,35 @@ button.roster-chip.selected {
 
 .subview-switch {
   display: flex;
-  gap: 4px;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x;
+  scrollbar-width: none;
+}
+
+.subview-switch::-webkit-scrollbar {
+  display: none;
 }
 
 .sub-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 5px 9px;
-  border-radius: 6px;
+  padding: 6px 10px;
+  border-radius: 7px;
   border: 1px solid var(--border-warm);
   background: var(--bg-surface);
   color: var(--ink-secondary);
-  font-size: 0.74rem;
+  font-size: 0.75rem;
   font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
@@ -874,6 +922,8 @@ button.roster-chip.selected {
 .preview-frame-wrap {
   height: 360px;
   background: #fff;
+  width: 100%;
+  min-width: 0;
 }
 
 .preview-iframe {
@@ -885,6 +935,9 @@ button.roster-chip.selected {
 .code-explorer {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
 }
 
 .file-tabs {
@@ -892,7 +945,18 @@ button.roster-chip.selected {
   gap: 4px;
   padding: 6px 10px;
   background: #241e18;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
   overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x;
+  scrollbar-width: none;
+}
+
+.file-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .file-tab {
@@ -901,8 +965,10 @@ button.roster-chip.selected {
   color: #bfb09e;
   font-family: var(--font-mono);
   font-size: 0.74rem;
-  padding: 4px 9px;
+  padding: 5px 9px;
   border-radius: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
@@ -2561,8 +2627,10 @@ button.roster-chip.selected {
 
 @media (max-width: 960px) {
   .project-picker,
-  .studio-status-pill {
-    display: none;
+  .studio-status-pill,
+  .panel-tabs,
+  .panel-tabs-4 {
+    display: none !important;
   }
 
   .provider-grid {

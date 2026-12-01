@@ -30,8 +30,9 @@ import type {
   IntegrationUpdateInput,
   ProjectArtifact,
 } from '../../../shared/types';
+import JSZip from 'jszip';
 import { ConnectPanel } from './ConnectPanel';
-import type { RuntimeConnectionMode } from '../api';
+import { getSavedServerUrl, type RuntimeConnectionMode } from '../api';
 
 export type PanelTab = 'inbox' | 'studio' | 'sprint' | 'connect';
 
@@ -442,13 +443,34 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
                     </button>
                   )}
                   {(workspaceFiles.length > 0 || projectArtifacts.length > 0) && (
-                    <a
+                    <button
+                      type="button"
                       className="btn-secondary-sm"
-                      href={`/api/projects/${activeProject.id}/zip`}
-                      download
+                      onClick={async () => {
+                        if (runtimeMode === 'server') {
+                          const base = getSavedServerUrl();
+                          window.open(`${base}/api/projects/${activeProject.id}/zip`, '_blank');
+                          return;
+                        }
+                        const zip = new JSZip();
+                        for (const f of workspaceFiles) {
+                          zip.file(f.path, f.content);
+                        }
+                        for (const art of projectArtifacts) {
+                          const slug = art.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32);
+                          zip.file(`docs/${slug}-v${art.version}.md`, art.content);
+                        }
+                        const blob = await zip.generateAsync({ type: 'blob' });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = `${activeProject.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32) || 'tac-project'}.zip`;
+                        a.click();
+                        window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+                      }}
                     >
                       <Download size={14} /> ZIP
-                    </a>
+                    </button>
                   )}
                 </div>
               </div>
