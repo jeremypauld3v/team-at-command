@@ -3,15 +3,18 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  ChevronDown,
   Code2,
   Download,
   ExternalLink,
   FileDiff,
   FileText,
   FlaskConical,
+  FolderKanban,
   GitPullRequest,
   Inbox,
   Kanban,
+  Maximize2,
   Play,
   Plug,
   Plus,
@@ -21,6 +24,7 @@ import {
   Terminal,
   Trash2,
   UserPlus,
+  X,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -43,6 +47,8 @@ interface WorkPanelProps {
   onChangeServerUrl: (url: string) => Promise<{ ok: boolean; message: string }>;
   activeTab: PanelTab;
   onChangeTab: (tab: PanelTab) => void;
+  onSelectProject: (projectId: string) => Promise<void>;
+  onOpenProjects: () => void;
   onResolveApproval: (id: string, decision: 'approve' | 'revise', note?: string) => Promise<void>;
   onSaveWorkspaceFile: (projectId: string, path: string, content: string) => Promise<void>;
   onRunWorkspaceTests: (projectId: string) => Promise<void>;
@@ -58,6 +64,14 @@ interface WorkPanelProps {
   onDeletePlaybookRule: (id: string) => Promise<void>;
   onSelectAgent: (agentId: string) => void;
   onOpenHire: () => void;
+  storageStats?: {
+    blueprintCount: number;
+    projectCount: number;
+    fileCount: number;
+    storageEngine: string;
+  };
+  onExportBackup?: () => Promise<void>;
+  onImportBackup?: (file: File) => Promise<void>;
 }
 
 export const WorkPanel: React.FC<WorkPanelProps> = ({
@@ -67,6 +81,8 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
   onChangeServerUrl,
   activeTab,
   onChangeTab,
+  onSelectProject,
+  onOpenProjects,
   onResolveApproval,
   onSaveWorkspaceFile,
   onRunWorkspaceTests,
@@ -82,10 +98,14 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
   onDeletePlaybookRule,
   onSelectAgent,
   onOpenHire,
+  storageStats,
+  onExportBackup,
+  onImportBackup,
 }) => {
   const [inboxMode, setInboxMode] = useState<'approvals' | 'activity'>('approvals');
   const [studioSub, setStudioSub] = useState<'preview' | 'editor' | 'diffs' | 'terminal' | 'docs'>('preview');
   const [sprintSub, setSprintSub] = useState<'board' | 'team' | 'playbook'>('board');
+  const [fullscreenPreview, setFullscreenPreview] = useState(false);
 
   const [revisionNotes, setRevisionNotes] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -127,6 +147,12 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
     projectArtifacts.find((a) => a.id === selectedArtifactId) ?? projectArtifacts[0] ?? null;
 
   useEffect(() => {
+    setIsDirty(false);
+    setSelectedArtifactId(null);
+    setFullscreenPreview(false);
+  }, [activeProject?.id]);
+
+  useEffect(() => {
     if (!workspaceFiles.length) {
       setSelectedFilePath('');
       setDraftContent('');
@@ -141,7 +167,7 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
     } else if (!isDirty && current.content !== draftContent) {
       setDraftContent(current.content);
     }
-  }, [workspaceFiles, selectedFilePath, isDirty, draftContent]);
+  }, [activeProject?.id, workspaceFiles, selectedFilePath, isDirty, draftContent]);
 
   const handleSelectFile = (path: string) => {
     const file = workspaceFiles.find((f) => f.path === path);
@@ -304,12 +330,22 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
                 <div className="approval-list">
                   {pendingApprovals.map((appr) => {
                     const linkedArt = state.artifacts.find((a) => a.id === appr.artifactId);
+                    const apprProject = state.projects.find((p) => p.id === appr.projectId);
+                    const apprWorkspace = state.workspaces?.[appr.projectId] ?? null;
+                    const apprHasPreview = Boolean(
+                      apprWorkspace?.previewHtml || linkedArt?.previewHtml
+                    );
                     return (
                       <article key={appr.id} className="approval-card">
                         <div className="approval-meta">
                           <span className={`pill pill-${appr.type}`}>
                             {appr.type.replace('_', ' ')}
                           </span>
+                          {apprProject && (
+                            <span className="appr-proj-tag" title={apprProject.title}>
+                              {apprProject.title}
+                            </span>
+                          )}
                           <button
                             type="button"
                             className="link-inline"
@@ -325,28 +361,34 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
                             <button
                               type="button"
                               className="btn-ghost-sm"
-                              onClick={() => {
+                              onClick={async () => {
+                                if (appr.projectId !== activeProject?.id) {
+                                  await onSelectProject(appr.projectId);
+                                }
                                 setSelectedArtifactId(linkedArt.id);
-                                setStudioSub(previewHtml ? 'preview' : 'docs');
+                                setStudioSub(apprHasPreview ? 'preview' : 'docs');
                                 onChangeTab('studio');
                               }}
                             >
                               <ExternalLink size={14} /> Open in Studio (v{linkedArt.version})
                             </button>
                           )}
-                          {workspace?.lastTestRun && (
+                          {apprWorkspace?.lastTestRun && (
                             <button
                               type="button"
                               className="btn-ghost-sm"
-                              onClick={() => {
+                              onClick={async () => {
+                                if (appr.projectId !== activeProject?.id) {
+                                  await onSelectProject(appr.projectId);
+                                }
                                 setStudioSub('terminal');
                                 onChangeTab('studio');
                               }}
                             >
                               <Terminal size={14} /> QA:{' '}
-                              {workspace.lastTestRun.passed
-                                ? `${workspace.lastTestRun.passedChecks}/${workspace.lastTestRun.totalChecks} Passed`
-                                : `${workspace.lastTestRun.failedChecks} Failed`}
+                              {apprWorkspace.lastTestRun.passed
+                                ? `${apprWorkspace.lastTestRun.passedChecks}/${apprWorkspace.lastTestRun.totalChecks} Passed`
+                                : `${apprWorkspace.lastTestRun.failedChecks} Failed`}
                             </button>
                           )}
                         </div>
@@ -410,9 +452,23 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
               <div className="vault-header">
                 <div className="vault-title-block">
                   <span className="eyebrow">
-                    {state.executionTarget.mode === 'ssh' ? 'SSH REMOTE WORKSPACE' : 'LOCAL WORKSPACE'}
+                    {runtimeMode === 'standalone'
+                      ? 'ON-DEVICE WORKSPACE'
+                      : state.executionTarget.mode === 'ssh'
+                        ? 'SSH REMOTE WORKSPACE'
+                        : 'LOCAL SERVER WORKSPACE'}
                   </span>
-                  <h3 className="vault-title">{activeProject.title}</h3>
+                  <button
+                    type="button"
+                    className="vault-title-btn"
+                    onClick={onOpenProjects}
+                    title="Switch or manage projects"
+                  >
+                    <h3 className="vault-title">{activeProject.title}</h3>
+                    {state.projects.length > 0 && (
+                      <ChevronDown size={15} style={{ flexShrink: 0, opacity: 0.75 }} />
+                    )}
+                  </button>
                 </div>
                 <div className="vault-header-actions">
                   {workspace?.lastTestRun && (
@@ -531,8 +587,19 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
                 {studioSub === 'preview' &&
                   (previewHtml ? (
                     <div className="preview-frame-wrap">
+                      <div className="preview-bar">
+                        <span className="eyebrow">LIVE SANDBOX PREVIEW</span>
+                        <button
+                          type="button"
+                          className="btn-secondary-sm"
+                          style={{ padding: '4px 9px', fontSize: '0.72rem' }}
+                          onClick={() => setFullscreenPreview(true)}
+                        >
+                          <Maximize2 size={12} /> Fullscreen
+                        </button>
+                      </div>
                       <iframe
-                        key={previewHtml.length}
+                        key={`${activeProject?.id ?? 'none'}-${previewHtml.length}`}
                         title="Workspace Live App Preview"
                         srcDoc={previewHtml}
                         sandbox="allow-scripts"
@@ -738,17 +805,24 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
               <>
                 {activeProject && projectTasks.length > 0 && (
                   <div className="sprint-sync-bar">
-                    <span className="eyebrow">
+                    <button
+                      type="button"
+                      className="btn-secondary-sm"
+                      onClick={onOpenProjects}
+                      style={{ padding: '5px 9px', fontSize: '0.72rem' }}
+                    >
+                      <FolderKanban size={13} /> {activeProject.title.slice(0, 18)} (
                       {projectTasks.filter((t) => t.status === 'completed').length}/
-                      {projectTasks.length} STAGES DONE
-                    </span>
+                      {projectTasks.length})
+                      <ChevronDown size={13} />
+                    </button>
                     <button
                       type="button"
                       className="btn-secondary-sm"
                       disabled={syncingPm}
                       onClick={handleSyncPm}
                     >
-                      <RefreshCw size={13} /> {syncingPm ? 'Syncing...' : 'Sync ClickUp / Trello / Linear'}
+                      <RefreshCw size={13} /> {syncingPm ? 'Syncing...' : 'Sync PM'}
                     </button>
                   </div>
                 )}
@@ -861,7 +935,7 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
           </div>
         )}
 
-        {/* ==================== 4. CONNECT TAB (MOBILE RUNTIME + AI BRAIN + LOCAL/SSH + INTEGRATIONS HUB) ==================== */}
+        {/* ==================== 4. CONNECT TAB (MOBILE RUNTIME + AI BRAIN + LOCAL/SSH + INTEGRATIONS + BACKUP) ==================== */}
         {activeTab === 'connect' && (
           <ConnectPanel
             state={state}
@@ -874,9 +948,42 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
             onTestExecution={onTestExecution}
             onUpdateIntegration={onUpdateIntegration}
             onTestIntegration={onTestIntegration}
+            storageStats={storageStats}
+            onExportBackup={onExportBackup}
+            onImportBackup={onImportBackup}
           />
         )}
       </div>
+
+      {/* FULLSCREEN LIVE PREVIEW OVERLAY */}
+      {fullscreenPreview && previewHtml && (
+        <div
+          className="preview-fullscreen-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Fullscreen Live Preview"
+        >
+          <div className="preview-fs-bar">
+            <div className="preview-fs-title">
+              <Play size={14} />
+              <span>{activeProject?.title ?? 'Live App Preview'}</span>
+            </div>
+            <button
+              type="button"
+              className="btn-secondary-sm"
+              onClick={() => setFullscreenPreview(false)}
+            >
+              <X size={14} /> Close
+            </button>
+          </div>
+          <iframe
+            title="Fullscreen Workspace Live App Preview"
+            srcDoc={previewHtml}
+            sandbox="allow-scripts"
+            className="preview-fs-iframe"
+          />
+        </div>
+      )}
     </section>
   );
 };

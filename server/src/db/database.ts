@@ -44,10 +44,32 @@ export class TacDatabase {
   }
 
   loadState(): CompanyStateSnapshot | null {
+    const activeBp = this.loadActiveBlueprint();
+    if (activeBp) {
+      const bpState = this.loadBlueprintState(activeBp);
+      if (bpState) return bpState;
+    }
     return this.getJson<CompanyStateSnapshot>('company_snapshot');
   }
 
   saveState(snapshot: CompanyStateSnapshot): void {
     this.setJson('company_snapshot', snapshot);
+    const bpId = snapshot?.company?.blueprintId;
+    if (bpId) {
+      this.setJson(`blueprint_snapshot:${bpId}`, snapshot);
+      this.setJson('active_blueprint', bpId);
+    }
+  }
+
+  loadActiveBlueprint(): string | null {
+    return this.getJson<string>('active_blueprint');
+  }
+
+  loadBlueprintState(blueprintId: string): CompanyStateSnapshot | null {
+    return this.getJson<CompanyStateSnapshot>(`blueprint_snapshot:${blueprintId}`);
+  }
+
+  saveBlueprintState(blueprintId: string, snapshot: CompanyStateSnapshot): void {
+    this.setJson(`blueprint_snapshot:${blueprintId}`, snapshot);
   }
 }

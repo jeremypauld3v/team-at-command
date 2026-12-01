@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Maximize2, ZoomIn, ZoomOut } from 'lucide-react';
+import { Maximize2 } from 'lucide-react';
 import type { AgentAvatar, AgentProfile, OfficeTheme } from '../../../shared/types';
 import {
   getFacingFromDelta,
@@ -136,9 +136,34 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
   );
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const zoomRef = useRef(1);
+  const panRef = useRef({ x: 0, y: 0 });
+  zoomRef.current = zoom;
+  panRef.current = pan;
+
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchRef = useRef<{
+    active: boolean;
+    startDist: number;
+    startMidX: number;
+    startMidY: number;
+    startZoom: number;
+    startPanX: number;
+    startPanY: number;
+  }>({
+    active: false,
+    startDist: 0,
+    startMidX: 0,
+    startMidY: 0,
+    startZoom: 1,
+    startPanX: 0,
+    startPanY: 0,
+  });
+  const lastTapRef = useRef(0);
   const dragRef = useRef({
     active: false,
     moved: false,
+    pointerId: -1,
     startX: 0,
     startY: 0,
     origX: 0,
@@ -595,19 +620,74 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
     };
   };
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    dragRef.current = {
+  const clampZoom = (z: number) => Math.max(0.65, Math.min(2.4, z));
+
+  const beginPinchIfTwo = () => {
+    const pts = Array.from(pointersRef.current.values());
+    if (pts.length !== 2) return;
+    const dist = Math.max(12, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+    pinchRef.current = {
       active: true,
-      moved: false,
-      startX: e.clientX,
-      startY: e.clientY,
-      origX: pan.x,
-      origY: pan.y,
+      startDist: dist,
+      startMidX: (pts[0].x + pts[1].x) / 2,
+      startMidY: (pts[0].y + pts[1].y) / 2,
+      startZoom: zoomRef.current,
+      startPanX: panRef.current.x,
+      startPanY: panRef.current.y,
     };
+    dragRef.current.active = false;
+    dragRef.current.moved = true;
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic events
+    }
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointersRef.current.size === 2) {
+      beginPinchIfTwo();
+      return;
+    }
+
+    if (pointersRef.current.size === 1) {
+      pinchRef.current.active = false;
+      dragRef.current = {
+        active: true,
+        moved: false,
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: panRef.current.x,
+        origY: panRef.current.y,
+      };
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!dragRef.current.active) return;
+    if (!pointersRef.current.has(e.pointerId)) return;
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointersRef.current.size === 2 && pinchRef.current.active) {
+      const pts = Array.from(pointersRef.current.values());
+      const dist = Math.max(12, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const midX = (pts[0].x + pts[1].x) / 2;
+      const midY = (pts[0].y + pts[1].y) / 2;
+      const nextZoom = clampZoom(pinchRef.current.startZoom * (dist / pinchRef.current.startDist));
+      const ratio = nextZoom / pinchRef.current.startZoom;
+      const rect = containerRef.current?.getBoundingClientRect();
+      const cx = rect ? rect.left + rect.width / 2 : midX;
+      const cy = rect ? rect.top + rect.height / 2 : midY;
+      const nextPanX = midX - cx - (pinchRef.current.startMidX - cx - pinchRef.current.startPanX) * ratio;
+      const nextPanY = midY - cy - (pinchRef.current.startMidY - cy - pinchRef.current.startPanY) * ratio;
+      setZoom(Number(nextZoom.toFixed(3)));
+      setPan({ x: nextPanX, y: nextPanY });
+      return;
+    }
+
+    if (!dragRef.current.active || dragRef.current.pointerId !== e.pointerId) return;
     const dx = e.clientX - dragRef.current.startX;
     const dy = e.clientY - dragRef.current.startY;
     if (Math.hypot(dx, dy) > 5) {
@@ -617,7 +697,28 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const wasTap = dragRef.current.active && !dragRef.current.moved;
+    pointersRef.current.delete(e.pointerId);
+
+    if (pinchRef.current.active) {
+      if (pointersRef.current.size < 2) {
+        pinchRef.current.active = false;
+      }
+      if (pointersRef.current.size === 1) {
+        const [remId, remPt] = Array.from(pointersRef.current.entries())[0];
+        dragRef.current = {
+          active: true,
+          moved: true,
+          pointerId: remId,
+          startX: remPt.x,
+          startY: remPt.y,
+          origX: panRef.current.x,
+          origY: panRef.current.y,
+        };
+      }
+      return;
+    }
+
+    const wasTap = dragRef.current.active && !dragRef.current.moved && dragRef.current.pointerId === e.pointerId;
     dragRef.current.active = false;
     if (!wasTap) return;
 
@@ -659,8 +760,37 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
       gp.gy <= ISO_CEO_ZONE.gy + ISO_CEO_ZONE.gh
     ) {
       onClickCeoDesk();
+      return;
+    }
+
+    // Double-tap empty office floor to smoothly reset zoom & pan
+    const now = Date.now();
+    if (now - lastTapRef.current < 300) {
+      setZoom(1);
+      setPan({ x: 0, y: 0 });
+      lastTapRef.current = 0;
+    } else {
+      lastTapRef.current = now;
     }
   };
+
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const factor = e.deltaY < 0 ? 1.1 : 0.9;
+    const prevZoom = zoomRef.current;
+    const nextZoom = clampZoom(prevZoom * factor);
+    const ratio = nextZoom / prevZoom;
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const nextPanX = e.clientX - cx - (e.clientX - cx - panRef.current.x) * ratio;
+    const nextPanY = e.clientY - cy - (e.clientY - cy - panRef.current.y) * ratio;
+    setZoom(Number(nextZoom.toFixed(3)));
+    setPan({ x: nextPanX, y: nextPanY });
+  };
+
+  const isCameraMoved =
+    Math.abs(zoom - 1) > 0.03 || Math.abs(pan.x) > 6 || Math.abs(pan.y) > 6;
 
   return (
     <div className="office-canvas-shell" ref={containerRef}>
@@ -670,42 +800,32 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onPointerCancel={() => {
+        onPointerCancel={(e) => {
+          pointersRef.current.delete(e.pointerId);
+          if (pointersRef.current.size < 2) pinchRef.current.active = false;
           dragRef.current.active = false;
         }}
+        onWheel={handleWheel}
       />
       <div className="canvas-clock-pill" title="Office lighting updates automatically with your local time">
         {clockLabel}
       </div>
-      <div className="canvas-hud">
-        <button
-          type="button"
-          className="hud-btn"
-          title="Zoom in"
-          onClick={() => setZoom((z) => Math.min(1.9, Number((z + 0.18).toFixed(2))))}
-        >
-          <ZoomIn size={15} />
-        </button>
-        <button
-          type="button"
-          className="hud-btn"
-          title="Zoom out"
-          onClick={() => setZoom((z) => Math.max(0.75, Number((z - 0.18).toFixed(2))))}
-        >
-          <ZoomOut size={15} />
-        </button>
-        <button
-          type="button"
-          className="hud-btn"
-          title="Reset camera"
-          onClick={() => {
-            setZoom(1);
-            setPan({ x: 0, y: 0 });
-          }}
-        >
-          <Maximize2 size={15} />
-        </button>
-      </div>
+      {isCameraMoved && (
+        <div className="canvas-hud">
+          <button
+            type="button"
+            className="hud-btn"
+            title="Reset camera view"
+            aria-label="Reset camera view"
+            onClick={() => {
+              setZoom(1);
+              setPan({ x: 0, y: 0 });
+            }}
+          >
+            <Maximize2 size={14} />
+          </button>
+        </div>
+      )}
     </div>
   );
 };

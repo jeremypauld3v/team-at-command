@@ -123,6 +123,26 @@ app.post('/api/projects/:id/resume', (req, res) => {
   }
 });
 
+// Direct Follow-Up Iteration on Existing Project
+app.post('/api/projects/:id/followup', async (req, res) => {
+  try {
+    const { instruction } = req.body as { instruction: string };
+    const snap = await engine.followUpProject(req.params.id, instruction || '');
+    res.json({ state: snap });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Follow-up failed' });
+  }
+});
+
+// Delete Saved Project
+app.delete('/api/projects/:id', (req, res) => {
+  try {
+    res.json(engine.deleteProject(req.params.id));
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : 'Delete failed' });
+  }
+});
+
 // Boss Direct Code Editor: Save File to Real Workspace
 app.put('/api/projects/:id/files', (req, res) => {
   try {

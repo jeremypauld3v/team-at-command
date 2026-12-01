@@ -21,9 +21,19 @@ import type {
   ZoneId,
 } from '../../shared/types';
 import { AI_PROVIDERS } from '../../shared/aiProviders';
+import {
+  idbFlush,
+  idbGet,
+  idbSet,
+  type ProjectAgentVisualState,
+  type TacBackupPayload,
+  type TacMultiBlueprintStore,
+} from './storage';
 
-const STATE_KEY = 'tac_mobile_state_v1';
+const LEGACY_STATE_KEY = 'tac_mobile_state_v1';
+const MULTI_STATE_KEY = 'tac_multi_state_v2';
 const SECRETS_KEY = 'tac_mobile_secrets_v1';
+const SECRETS_IDB_KEY = 'tac_mobile_secrets_v2';
 
 interface LocalSecrets {
   aiKeys: Record<AiProviderId, string>;
@@ -628,17 +638,116 @@ async function callDirectAiWithFallback(params: {
 
 class MobileLocalEngine {
   private state: CompanyStateSnapshot;
+  private blueprints: Partial<Record<BlueprintId, CompanyStateSnapshot>> = {};
+  private projectAgentStates: Record<string, Record<string, ProjectAgentVisualState>> = {};
   private secrets: LocalSecrets;
   private listeners = new Set<(snap: CompanyStateSnapshot) => void>();
-  private runToken = 0;
+  private projectRunTokens = new Map<string, number>();
+  private readyPromise: Promise<void>;
 
   constructor() {
-    this.secrets = this.loadSecrets();
-    this.state = this.loadState();
+    this.secrets = this.loadSecretsSync();
+    this.state = this.loadLegacyStateSync();
+    this.blueprints[this.state.company.blueprintId] = this.state;
     this.syncPublicKeys();
+    this.readyPromise = this.hydrateFromIndexedDb();
+
+    if (typeof window !== 'undefined') {
+      const flush = () => {
+        this.persistStore(false);
+        void idbFlush();
+      };
+      window.addEventListener('pagehide', flush);
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') flush();
+      });
+    }
   }
 
-  private loadSecrets(): LocalSecrets {
+  ready(): Promise<void> {
+    return this.readyPromise;
+  }
+
+  private normalizeColdSnapshot(snap: CompanyStateSnapshot): CompanyStateSnapshot {
+    if (snap.settings) snap.settings.mode = 'live';
+    if (!snap.workspaces) snap.workspaces = {};
+    if (!snap.terminalLogs) snap.terminalLogs = [];
+    if (!snap.integrationLogs) snap.integrationLogs = [];
+    if (!Array.isArray(snap.integrations) || snap.integrations.length === 0) {
+      snap.integrations = defaultIntegrations();
+    }
+    snap.agents.forEach((a) => {
+      if (a.status === 'working' || a.status === 'thinking' || a.status === 'handoff') {
+        a.status = 'idle';
+        a.carryingItem = null;
+      }
+    });
+    return snap;
+  }
+
+  private async hydrateFromIndexedDb(): Promise<void> {
+    try {
+      const idbSecrets = await idbGet<Partial<LocalSecrets>>(SECRETS_IDB_KEY);
+      if (idbSecrets) {
+        const mergedAi = { ...defaultSecrets().aiKeys, ...(idbSecrets.aiKeys ?? {}) };
+        // Keep any newer key present in sync localStorage
+        (Object.keys(mergedAi) as AiProviderId[]).forEach((k) => {
+          if (this.secrets.aiKeys[k]?.trim()) mergedAi[k] = this.secrets.aiKeys[k];
+        });
+        this.secrets = {
+          aiKeys: mergedAi,
+          integrationSecrets: {
+            ...defaultSecrets().integrationSecrets,
+            ...(idbSecrets.integrationSecrets ?? {}),
+            ...this.secrets.integrationSecrets,
+          },
+        };
+      }
+
+      const stored = await idbGet<TacMultiBlueprintStore>(MULTI_STATE_KEY);
+      if (stored && stored.version === 2 && stored.blueprints) {
+        const loaded: Partial<Record<BlueprintId, CompanyStateSnapshot>> = {};
+        (Object.keys(stored.blueprints) as BlueprintId[]).forEach((bpId) => {
+          const snap = stored.blueprints[bpId];
+          if (snap?.company && Array.isArray(snap.agents)) {
+            loaded[bpId] = this.normalizeColdSnapshot(snap);
+          }
+        });
+        if (Object.keys(loaded).length > 0) {
+          this.blueprints = loaded;
+          this.projectAgentStates = stored.projectAgentStates || {};
+          // Clean transient visual states after cold restart
+          Object.values(this.projectAgentStates).forEach((agentMap) => {
+            Object.values(agentMap).forEach((v) => {
+              if (v.status === 'working' || v.status === 'thinking' || v.status === 'handoff') {
+                v.status = 'idle';
+                v.carryingItem = null;
+              }
+            });
+          });
+          const activeBp: BlueprintId =
+            stored.activeBlueprintId && loaded[stored.activeBlueprintId]
+              ? stored.activeBlueprintId
+              : (Object.keys(loaded)[0] as BlueprintId);
+          this.state = loaded[activeBp]!;
+          this.applyProjectAgentVisuals(this.state, this.state.activeProjectId);
+          this.syncPublicKeys();
+          const snap = this.getSnapshot();
+          this.listeners.forEach((fn) => fn(snap));
+          return;
+        }
+      }
+
+      // Auto-migrate existing localStorage state into IndexedDB
+      this.blueprints[this.state.company.blueprintId] = this.state;
+      this.persistStore(false);
+      void idbSet(SECRETS_IDB_KEY, this.secrets);
+    } catch {
+      // Keep sync state on IndexedDB error
+    }
+  }
+
+  private loadSecretsSync(): LocalSecrets {
     try {
       const raw = localStorage.getItem(SECRETS_KEY);
       if (raw) {
@@ -663,6 +772,7 @@ class MobileLocalEngine {
     } catch {
       // ignore
     }
+    void idbSet(SECRETS_IDB_KEY, this.secrets);
   }
 
   private createInitialState(bpId: BlueprintId): CompanyStateSnapshot {
@@ -756,23 +866,13 @@ class MobileLocalEngine {
     };
   }
 
-  private loadState(): CompanyStateSnapshot {
+  private loadLegacyStateSync(): CompanyStateSnapshot {
     try {
-      const raw = localStorage.getItem(STATE_KEY);
+      const raw = localStorage.getItem(LEGACY_STATE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as CompanyStateSnapshot;
         if (parsed?.company && Array.isArray(parsed.agents)) {
-          if (parsed.settings) {
-            parsed.settings.mode = 'live';
-          }
-          // Reset transient walking/working statuses on cold mobile restart
-          parsed.agents.forEach((a) => {
-            if (a.status === 'working' || a.status === 'thinking' || a.status === 'handoff') {
-              a.status = 'idle';
-              a.carryingItem = null;
-            }
-          });
-          return parsed;
+          return this.normalizeColdSnapshot(parsed);
         }
       }
     } catch {
@@ -788,17 +888,64 @@ class MobileLocalEngine {
     this.state.settings.providerKeys = statuses;
     this.state.settings.hasApiKey = statuses[prov].hasKey;
     this.state.settings.apiKeyMasked = statuses[prov].masked;
+
+    // Keep global settings/execution/integrations synchronized across all saved blueprints
+    const sharedSettings = { ...this.state.settings };
+    const sharedExec = { ...this.state.executionTarget };
+    const sharedInts = this.state.integrations;
+    (Object.keys(this.blueprints) as BlueprintId[]).forEach((bpId) => {
+      const b = this.blueprints[bpId];
+      if (b && b !== this.state) {
+        b.settings = { ...sharedSettings };
+        b.executionTarget = { ...sharedExec };
+        b.integrations = sharedInts;
+      }
+    });
+  }
+
+  private persistStore(emit = true) {
+    this.syncPublicKeys();
+    this.blueprints[this.state.company.blueprintId] = this.state;
+    const payload: TacMultiBlueprintStore = {
+      version: 2,
+      activeBlueprintId: this.state.company.blueprintId,
+      blueprints: this.blueprints,
+      projectAgentStates: this.projectAgentStates,
+      updatedAt: nowIso(),
+    };
+    void idbSet(MULTI_STATE_KEY, payload);
+    // Keep best-effort active snapshot in localStorage for instant cold boot & legacy readers
+    try {
+      localStorage.setItem(LEGACY_STATE_KEY, JSON.stringify(this.state));
+    } catch {
+      // IndexedDB is primary unlimited store — ignore 5MB localStorage quota errors
+    }
+    if (emit) {
+      const snap = this.getSnapshot();
+      this.listeners.forEach((fn) => fn(snap));
+    }
   }
 
   private persistAndEmit() {
-    this.syncPublicKeys();
-    try {
-      localStorage.setItem(STATE_KEY, JSON.stringify(this.state));
-    } catch {
-      // ignore storage quota errors
-    }
-    const snap = this.getSnapshot();
-    this.listeners.forEach((fn) => fn(snap));
+    this.persistStore(true);
+  }
+
+  private pushActivityTo(
+    targetState: CompanyStateSnapshot,
+    agentId: string | null,
+    agentName: string,
+    type: ActivityEvent['type'],
+    message: string
+  ) {
+    targetState.activity.unshift({
+      id: uid('act'),
+      timestamp: nowIso(),
+      agentId,
+      agentName,
+      type,
+      message,
+    });
+    if (targetState.activity.length > 80) targetState.activity.length = 80;
   }
 
   private pushActivity(
@@ -807,15 +954,105 @@ class MobileLocalEngine {
     type: ActivityEvent['type'],
     message: string
   ) {
-    this.state.activity.unshift({
-      id: uid('act'),
-      timestamp: nowIso(),
-      agentId,
-      agentName,
-      type,
-      message,
+    this.pushActivityTo(this.state, agentId, agentName, type, message);
+  }
+
+  private ensureProjectVisuals(bpState: CompanyStateSnapshot, projectId: string): Record<string, ProjectAgentVisualState> {
+    if (!this.projectAgentStates[projectId]) {
+      const bag: Record<string, ProjectAgentVisualState> = {};
+      bpState.agents.forEach((a, idx) => {
+        bag[a.id] = {
+          status: 'idle',
+          currentZone: idx % 2 === 0 ? a.deskZone : 'lounge',
+          targetZone: idx % 2 === 0 ? a.deskZone : 'lounge',
+          speech: 'Ready at desk!',
+          carryingItem: null,
+          progress: 0,
+          currentTaskId: null,
+        };
+      });
+      this.projectAgentStates[projectId] = bag;
+    }
+    return this.projectAgentStates[projectId];
+  }
+
+  private setAgentVisualForProject(
+    bpState: CompanyStateSnapshot,
+    projectId: string,
+    agentId: string,
+    patch: Partial<ProjectAgentVisualState>
+  ) {
+    const bag = this.ensureProjectVisuals(bpState, projectId);
+    const ag = bpState.agents.find((a) => a.id === agentId);
+    const prev: ProjectAgentVisualState = bag[agentId] ?? {
+      status: 'idle',
+      currentZone: ag?.deskZone ?? 'lounge',
+      targetZone: ag?.deskZone ?? 'lounge',
+      speech: 'Ready!',
+      carryingItem: null,
+      progress: 0,
+      currentTaskId: null,
+    };
+    const next: ProjectAgentVisualState = { ...prev, ...patch };
+    bag[agentId] = next;
+    // Mirror onto visible Office agents only when this project is the blueprint's active project
+    if (bpState.activeProjectId === projectId && ag) {
+      ag.status = next.status;
+      ag.currentZone = next.currentZone;
+      ag.targetZone = next.targetZone;
+      ag.speech = next.speech;
+      ag.carryingItem = next.carryingItem;
+      ag.progress = next.progress;
+      ag.currentTaskId = next.currentTaskId;
+    }
+  }
+
+  private applyProjectAgentVisuals(bpState: CompanyStateSnapshot, projectId: string | null) {
+    if (!projectId) {
+      bpState.agents.forEach((a, idx) => {
+        a.status = 'idle';
+        a.currentZone = idx % 2 === 0 ? a.deskZone : 'lounge';
+        a.targetZone = a.currentZone;
+        a.speech = 'Ready at desk!';
+        a.carryingItem = null;
+        a.progress = 0;
+        a.currentTaskId = null;
+      });
+      return;
+    }
+    const bag = this.ensureProjectVisuals(bpState, projectId);
+    bpState.agents.forEach((a) => {
+      const v = bag[a.id];
+      if (v) {
+        a.status = v.status;
+        a.currentZone = v.currentZone;
+        a.targetZone = v.targetZone;
+        a.speech = v.speech;
+        a.carryingItem = v.carryingItem;
+        a.progress = v.progress;
+        a.currentTaskId = v.currentTaskId;
+      }
     });
-    if (this.state.activity.length > 60) this.state.activity.length = 60;
+  }
+
+  private findBlueprintStateByProject(projectId: string): { bpId: BlueprintId; bpState: CompanyStateSnapshot } | null {
+    for (const bpId of Object.keys(this.blueprints) as BlueprintId[]) {
+      const st = this.blueprints[bpId];
+      if (st?.projects.some((p) => p.id === projectId)) {
+        return { bpId, bpState: st };
+      }
+    }
+    return null;
+  }
+
+  private nextProjectRunToken(projectId: string): number {
+    const next = (this.projectRunTokens.get(projectId) ?? 0) + 1;
+    this.projectRunTokens.set(projectId, next);
+    return next;
+  }
+
+  private isCurrentProjectRun(projectId: string, token: number): boolean {
+    return this.projectRunTokens.get(projectId) === token;
   }
 
   subscribe(listener: (snap: CompanyStateSnapshot) => void): () => void {
@@ -827,15 +1064,114 @@ class MobileLocalEngine {
     return JSON.parse(JSON.stringify(this.state)) as CompanyStateSnapshot;
   }
 
-  switchBlueprint(blueprintId: BlueprintId): CompanyStateSnapshot {
-    this.runToken++;
+  getStorageStats(): { blueprintCount: number; projectCount: number; fileCount: number; storageEngine: string } {
+    this.blueprints[this.state.company.blueprintId] = this.state;
+    const bps = Object.values(this.blueprints).filter(Boolean) as CompanyStateSnapshot[];
+    let projectCount = 0;
+    let fileCount = 0;
+    bps.forEach((b) => {
+      projectCount += b.projects.length;
+      Object.values(b.workspaces || {}).forEach((ws) => {
+        fileCount += ws.files.length;
+      });
+    });
+    return {
+      blueprintCount: bps.length,
+      projectCount,
+      fileCount,
+      storageEngine: typeof indexedDB !== 'undefined' ? 'IndexedDB' : 'localStorage',
+    };
+  }
+
+  exportBackup(): TacBackupPayload {
+    this.syncPublicKeys();
+    this.blueprints[this.state.company.blueprintId] = this.state;
+    const cleanBlueprints: Partial<Record<BlueprintId, CompanyStateSnapshot>> = {};
+    (Object.keys(this.blueprints) as BlueprintId[]).forEach((bpId) => {
+      const b = this.blueprints[bpId];
+      if (!b) return;
+      const clone = JSON.parse(JSON.stringify(b)) as CompanyStateSnapshot;
+      // Ensure zero raw secrets ever appear in backup payload
+      clone.settings.apiKeyMasked = '';
+      clone.settings.hasApiKey = false;
+      cleanBlueprints[bpId] = clone;
+    });
+    return {
+      app: 'TeamAtCommand',
+      formatVersion: 2,
+      exportedAt: nowIso(),
+      store: {
+        version: 2,
+        activeBlueprintId: this.state.company.blueprintId,
+        blueprints: cleanBlueprints,
+        projectAgentStates: JSON.parse(JSON.stringify(this.projectAgentStates)),
+        updatedAt: nowIso(),
+      },
+    };
+  }
+
+  importBackup(raw: unknown): CompanyStateSnapshot {
+    const parsed = raw as Partial<TacBackupPayload>;
+    if (!parsed || parsed.app !== 'TeamAtCommand' || !parsed.store?.blueprints) {
+      throw new Error('Invalid TeamAtCommand backup file.');
+    }
     const savedSettings = { ...this.state.settings, mode: 'live' as const };
     const savedExec = { ...this.state.executionTarget };
     const savedInt = this.state.integrations;
-    this.state = this.createInitialState(blueprintId);
-    this.state.settings = savedSettings;
-    this.state.executionTarget = savedExec;
-    this.state.integrations = savedInt;
+
+    const restored: Partial<Record<BlueprintId, CompanyStateSnapshot>> = {};
+    (Object.keys(parsed.store.blueprints) as BlueprintId[]).forEach((bpId) => {
+      const snap = parsed.store?.blueprints?.[bpId];
+      if (snap?.company && Array.isArray(snap.agents) && BLUEPRINTS[bpId]) {
+        const clean = this.normalizeColdSnapshot(snap);
+        clean.settings = { ...clean.settings, ...savedSettings, mode: 'live' };
+        clean.executionTarget = { ...savedExec };
+        clean.integrations = savedInt;
+        restored[bpId] = clean;
+      }
+    });
+    if (Object.keys(restored).length === 0) {
+      throw new Error('Backup contains no valid studio workspaces.');
+    }
+    this.projectRunTokens.clear();
+    this.blueprints = restored;
+    this.projectAgentStates = parsed.store.projectAgentStates || {};
+    const targetBp =
+      parsed.store.activeBlueprintId && restored[parsed.store.activeBlueprintId]
+        ? parsed.store.activeBlueprintId
+        : (Object.keys(restored)[0] as BlueprintId);
+    this.state = restored[targetBp]!;
+    this.applyProjectAgentVisuals(this.state, this.state.activeProjectId);
+    this.persistAndEmit();
+    return this.getSnapshot();
+  }
+
+  switchBlueprint(blueprintId: BlueprintId): CompanyStateSnapshot {
+    if (!BLUEPRINTS[blueprintId]) throw new Error(`Unknown blueprint: ${blueprintId}`);
+    if (this.state.company.blueprintId === blueprintId) {
+      return this.getSnapshot();
+    }
+    // Preserve current blueprint & let any background project pipelines continue uninterrupted!
+    this.blueprints[this.state.company.blueprintId] = this.state;
+    const savedSettings = { ...this.state.settings, mode: 'live' as const };
+    const savedExec = { ...this.state.executionTarget };
+    const savedInt = this.state.integrations;
+
+    const existing = this.blueprints[blueprintId];
+    if (existing) {
+      existing.settings = savedSettings;
+      existing.executionTarget = savedExec;
+      existing.integrations = savedInt;
+      this.state = existing;
+    } else {
+      const fresh = this.createInitialState(blueprintId);
+      fresh.settings = savedSettings;
+      fresh.executionTarget = savedExec;
+      fresh.integrations = savedInt;
+      this.blueprints[blueprintId] = fresh;
+      this.state = fresh;
+    }
+    this.applyProjectAgentVisuals(this.state, this.state.activeProjectId);
     this.persistAndEmit();
     return this.getSnapshot();
   }
@@ -843,8 +1179,27 @@ class MobileLocalEngine {
   selectProject(projectId: string): CompanyStateSnapshot {
     if (this.state.projects.some((p) => p.id === projectId)) {
       this.state.activeProjectId = projectId;
+      this.applyProjectAgentVisuals(this.state, projectId);
       this.persistAndEmit();
     }
+    return this.getSnapshot();
+  }
+
+  deleteProject(projectId: string): CompanyStateSnapshot {
+    this.nextProjectRunToken(projectId);
+    this.projectRunTokens.delete(projectId);
+    delete this.projectAgentStates[projectId];
+    this.state.projects = this.state.projects.filter((p) => p.id !== projectId);
+    this.state.tasks = this.state.tasks.filter((t) => t.projectId !== projectId);
+    this.state.artifacts = this.state.artifacts.filter((a) => a.projectId !== projectId);
+    this.state.approvals = this.state.approvals.filter((a) => a.projectId !== projectId);
+    this.state.terminalLogs = this.state.terminalLogs.filter((l) => l.projectId !== projectId);
+    delete this.state.workspaces[projectId];
+    if (this.state.activeProjectId === projectId) {
+      this.state.activeProjectId = this.state.projects[0]?.id ?? null;
+      this.applyProjectAgentVisuals(this.state, this.state.activeProjectId);
+    }
+    this.persistAndEmit();
     return this.getSnapshot();
   }
 
@@ -941,7 +1296,8 @@ class MobileLocalEngine {
       );
     }
 
-    const bp = BLUEPRINTS[this.state.company.blueprintId];
+    const bpId = this.state.company.blueprintId;
+    const bp = BLUEPRINTS[bpId];
     const projectId = uid('proj');
     const project: ProjectRecord = {
       id: projectId,
@@ -957,6 +1313,8 @@ class MobileLocalEngine {
     this.state.projects.unshift(project);
     this.state.activeProjectId = projectId;
     this.state.standupActive = false;
+    this.ensureProjectVisuals(this.state, projectId);
+    this.applyProjectAgentVisuals(this.state, projectId);
 
     const tasks: ProjectTask[] = bp.stages.map((st, idx) => {
       const ag = this.state.agents[st.roleIdx % this.state.agents.length];
@@ -986,49 +1344,266 @@ class MobileLocalEngine {
       lastTestRun: null,
     };
 
-    this.pushActivity(null, 'You (CEO)', 'info', `New command: "${cleanGoal}"`);
+    this.pushActivity(null, 'You (CEO)', 'info', `[${project.title}] Launched new project`);
     this.persistAndEmit();
 
-    void this.runPipelineFromStage(projectId, 0);
+    void this.runPipelineFromStage(bpId, projectId, 0);
     return { state: this.getSnapshot() };
   }
 
+  async followUpProject(projectId: string, instruction: string): Promise<{ state: CompanyStateSnapshot }> {
+    const clean = instruction.trim();
+    if (!clean) throw new Error('Please enter a follow-up instruction.');
+
+    const prov = this.state.settings.aiProvider || 'gemini';
+    const spec = AI_PROVIDERS[prov];
+    const key = (this.secrets.aiKeys[prov] || '').trim();
+    if (spec.needsApiKey && !key) {
+      throw new Error(
+        `No API key configured for ${spec.label}. Open AI & Keys to paste your API key (or switch to Local Ollama).`
+      );
+    }
+
+    const located = this.findBlueprintStateByProject(projectId);
+    if (!located) throw new Error('Project not found.');
+    const { bpId, bpState } = located;
+    const proj = bpState.projects.find((p) => p.id === projectId);
+    if (!proj) throw new Error('Project not found.');
+
+    const existingTasks = bpState.tasks.filter((t) => t.projectId === projectId);
+    const followUpNum = existingTasks.filter((t) => t.title.startsWith('Follow-Up')).length + 1;
+    const builder =
+      bpState.agents.find((a) => a.modelTier === 'pro') ??
+      bpState.agents[bpState.agents.length - 1] ??
+      bpState.agents[0];
+
+    const task: ProjectTask = {
+      id: uid('task'),
+      projectId,
+      stageIndex: existingTasks.length,
+      title: `Follow-Up #${followUpNum}: ${clean.slice(0, 38)}`,
+      description: clean,
+      assigneeId: builder.id,
+      status: 'in_progress',
+      revisionCount: 0,
+      maxRevisions: bpState.settings.maxLoopTurns,
+      artifactId: null,
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+    };
+    bpState.tasks.push(task);
+    proj.status = 'active';
+    bpState.activeProjectId = projectId;
+    if (!bpState.workspaces[projectId]) {
+      bpState.workspaces[projectId] = {
+        projectId,
+        rootPath: `mobile://workspaces/${projectId}`,
+        files: [],
+        previewHtml: null,
+        diffs: [],
+        lastTestRun: null,
+      };
+    }
+
+    this.setAgentVisualForProject(bpState, projectId, builder.id, {
+      status: 'working',
+      currentZone: builder.deskZone,
+      targetZone: builder.deskZone,
+      currentTaskId: task.id,
+      progress: 25,
+      carryingItem: null,
+      speech: `Iterating: ${clean.slice(0, 26)}...`,
+    });
+    this.pushActivityTo(bpState, builder.id, builder.name, 'info', `[${proj.title}] Follow-Up #${followUpNum}: "${clean}"`);
+    this.persistAndEmit();
+
+    void this.runFollowUpIteration(bpId, projectId, task.id, builder.id, clean);
+    return { state: this.getSnapshot() };
+  }
+
+  private async runFollowUpIteration(
+    bpId: BlueprintId,
+    projectId: string,
+    taskId: string,
+    agentId: string,
+    instruction: string
+  ) {
+    const myRun = this.nextProjectRunToken(projectId);
+    const bpState = this.blueprints[bpId];
+    if (!bpState) return;
+    const proj = bpState.projects.find((p) => p.id === projectId);
+    const task = bpState.tasks.find((t) => t.id === taskId);
+    const agent = bpState.agents.find((a) => a.id === agentId) ?? bpState.agents[0];
+    if (!proj || !task || !agent) return;
+
+    try {
+      const ws = bpState.workspaces[projectId];
+      const existingFilesBlock = ws?.files.length
+        ? `\n\nCURRENT WORKSPACE FILES (update & preserve existing functionality while applying the Boss follow-up):\n${ws.files
+            .map((f) => `\`\`\`file:${f.path}\n${f.content}\n\`\`\``)
+            .join('\n\n')}`
+        : '';
+
+      const prov = (agent.providerOverride || this.state.settings.aiProvider) as AiProviderId;
+      const spec = AI_PROVIDERS[prov];
+      const key = (this.secrets.aiKeys[prov] || '').trim();
+      if (spec.needsApiKey && !key) {
+        throw new Error(`No API key configured for ${spec.label}. Open AI & Keys first.`);
+      }
+      const model =
+        agent.modelOverride ||
+        (agent.modelTier === 'pro' ? this.state.settings.proModel : this.state.settings.fastModel);
+      const playbookTxt = bpState.playbook.map((r) => `- ${r.rule}`).join('\n');
+
+      this.setAgentVisualForProject(bpState, projectId, agent.id, { progress: 55 });
+      this.persistAndEmit();
+
+      const res = await callDirectAiWithFallback({
+        provider: prov,
+        apiKey: key,
+        customBaseUrl: this.state.settings.customBaseUrl,
+        model,
+        fallbackModel: this.state.settings.fastModel,
+        systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}\nOutput updated multi-file code using fenced blocks with file:<path> headers:\n\`\`\`file:index.html\n...\n\`\`\`\n\`\`\`file:styles.css\n...\n\`\`\`\n\`\`\`file:core.mjs\n...\n\`\`\`\n\`\`\`file:app.js\n...\n\`\`\`\n\`\`\`file:tests/app.test.mjs\n...\n\`\`\``,
+        userPrompt: `Project Goal: ${proj.goal}\nBOSS FOLLOW-UP REQUEST: ${instruction}${existingFilesBlock}\nApply the follow-up cleanly to the existing app. Output full updated contents for every file you modify or add.`,
+        maxTokens: 12288,
+      });
+
+      if (!this.isCurrentProjectRun(projectId, myRun)) return;
+
+      const parsed = parseMultiFileCodeResponse(res.text);
+      agent.tokensUsed += res.tokens;
+      agent.estimatedCostUsd += res.costUsd;
+      proj.totalTokens += res.tokens;
+      proj.totalCostUsd += res.costUsd;
+
+      // Merge modified/new files with existing untouched workspace files!
+      const mergedMap = new Map<string, CodeFile>();
+      (ws?.files ?? []).forEach((f) => mergedMap.set(f.path, { ...f }));
+      const newDiffs: FileDiffEntry[] = [];
+      parsed.files.forEach((f) => {
+        const prev = mergedMap.get(f.path)?.content ?? null;
+        newDiffs.push(computeDiff(f.path, prev, f.content, agent.name));
+        mergedMap.set(f.path, f);
+      });
+      const mergedFiles = Array.from(mergedMap.values());
+      const previewHtml = buildPreviewHtml(mergedFiles);
+
+      if (ws) {
+        ws.files = mergedFiles;
+        ws.previewHtml = previewHtml;
+        ws.diffs = [...newDiffs, ...ws.diffs].slice(0, 40);
+      }
+
+      const artId = uid('art');
+      const existingCount = bpState.artifacts.filter((a) => a.projectId === projectId).length;
+      bpState.artifacts.unshift({
+        id: artId,
+        projectId,
+        taskId: task.id,
+        authorAgentId: agent.id,
+        title: task.title,
+        type: 'code-bundle',
+        content: `## ${task.title}\n\n${parsed.summary}\n\n**Model:** \`${res.modelUsed}\`\n**Updated files:** ${parsed.files.map((f) => `\`${f.path}\``).join(', ')}`,
+        files: mergedFiles,
+        previewHtml: previewHtml ?? undefined,
+        version: existingCount + 1,
+        createdAt: nowIso(),
+      });
+      task.artifactId = artId;
+      task.status = 'completed';
+      task.updatedAt = nowIso();
+
+      // Run QA automatically on updated workspace
+      this.runLocalQaChecksOnState(bpState, projectId, agent.name);
+
+      const hasPending = bpState.tasks.some((t) => t.projectId === projectId && t.status !== 'completed');
+      proj.status = hasPending ? 'active' : 'completed';
+      this.setAgentVisualForProject(bpState, projectId, agent.id, {
+        status: 'idle',
+        carryingItem: null,
+        currentTaskId: null,
+        targetZone: agent.deskZone,
+        progress: 100,
+        speech: 'Follow-up shipped!',
+      });
+      this.pushActivityTo(bpState, agent.id, agent.name, 'info', `[${proj.title}] Completed ${task.title}`);
+      this.persistAndEmit();
+    } catch (err) {
+      if (!this.isCurrentProjectRun(projectId, myRun)) return;
+      const msg = err instanceof Error ? err.message : 'Follow-up AI error';
+      const isKeyErr = /no api key|api_key|invalid.*key|unauthorized|401|403/i.test(msg);
+      task.status = 'needs_boss_input';
+      task.updatedAt = nowIso();
+      this.setAgentVisualForProject(bpState, projectId, agent.id, {
+        status: 'blocked',
+        carryingItem: null,
+        progress: 0,
+        speech: isKeyErr ? 'Missing/invalid API key' : `AI error: ${msg.slice(0, 34)}`,
+      });
+      this.pushActivityTo(bpState, agent.id, agent.name, 'guardrail', `[${proj.title}] ${task.title} stopped: ${msg}`);
+      this.persistAndEmit();
+    }
+  }
+
   resumeProject(projectId: string): CompanyStateSnapshot {
-    const nextTask = this.state.tasks
+    const located = this.findBlueprintStateByProject(projectId);
+    if (!located) return this.getSnapshot();
+    const { bpId, bpState } = located;
+    const nextTask = bpState.tasks
       .filter((t) => t.projectId === projectId && t.status !== 'completed')
       .sort((a, b) => a.stageIndex - b.stageIndex)[0];
     if (nextTask) {
-      const proj = this.state.projects.find((p) => p.id === projectId);
+      const proj = bpState.projects.find((p) => p.id === projectId);
       if (proj) proj.status = 'active';
       this.persistAndEmit();
-      void this.runPipelineFromStage(projectId, nextTask.stageIndex);
+      if (nextTask.title.startsWith('Follow-Up')) {
+        void this.runFollowUpIteration(bpId, projectId, nextTask.id, nextTask.assigneeId, nextTask.description);
+      } else {
+        void this.runPipelineFromStage(bpId, projectId, nextTask.stageIndex);
+      }
     }
     return this.getSnapshot();
   }
 
-  private async runPipelineFromStage(projectId: string, startIndex: number, revisionNote?: string) {
-    const myRun = ++this.runToken;
-    const bp = BLUEPRINTS[this.state.company.blueprintId];
-    const proj = this.state.projects.find((p) => p.id === projectId);
+  private async runPipelineFromStage(
+    bpId: BlueprintId,
+    projectId: string,
+    startIndex: number,
+    revisionNote?: string
+  ) {
+    const myRun = this.nextProjectRunToken(projectId);
+    const bpState = this.blueprints[bpId];
+    const bp = BLUEPRINTS[bpId];
+    if (!bpState || !bp) return;
+    const proj = bpState.projects.find((p) => p.id === projectId);
     if (!proj) return;
 
-    const projectTasks = this.state.tasks
-      .filter((t) => t.projectId === projectId)
+    const projectTasks = bpState.tasks
+      .filter((t) => t.projectId === projectId && !t.title.startsWith('Follow-Up'))
       .sort((a, b) => a.stageIndex - b.stageIndex);
 
     for (let i = startIndex; i < projectTasks.length; i++) {
-      if (this.runToken !== myRun) return;
+      if (!this.isCurrentProjectRun(projectId, myRun)) return;
       const task = projectTasks[i];
       const stageDef = bp.stages[i];
-      const agent = this.state.agents.find((a) => a.id === task.assigneeId) ?? this.state.agents[0];
+      const agent = bpState.agents.find((a) => a.id === task.assigneeId) ?? bpState.agents[0];
       if (!agent || !stageDef) continue;
 
       // Budget cap check (0 = Unlimited)
       if (this.state.settings.budgetCapUsd > 0 && proj.totalCostUsd >= this.state.settings.budgetCapUsd) {
         proj.status = 'paused_budget';
-        agent.status = 'blocked';
-        agent.speech = 'Budget cap reached!';
-        this.pushActivity(agent.id, agent.name, 'guardrail', `Paused: project reached $${this.state.settings.budgetCapUsd.toFixed(2)} budget cap.`);
+        this.setAgentVisualForProject(bpState, projectId, agent.id, {
+          status: 'blocked',
+          speech: 'Budget cap reached!',
+        });
+        this.pushActivityTo(
+          bpState,
+          agent.id,
+          agent.name,
+          'guardrail',
+          `[${proj.title}] Paused: reached $${this.state.settings.budgetCapUsd.toFixed(2)} budget cap.`
+        );
         this.persistAndEmit();
         return;
       }
@@ -1036,46 +1611,51 @@ class MobileLocalEngine {
       // Walk to desk & start stage
       task.status = 'in_progress';
       task.updatedAt = nowIso();
-      agent.status = 'working';
-      agent.targetZone = agent.deskZone;
-      agent.currentZone = agent.deskZone;
-      agent.currentTaskId = task.id;
-      agent.progress = 20;
-      agent.speech = revisionNote ? 'Applying Boss revision...' : `Working on ${stageDef.title}...`;
-      this.pushActivity(agent.id, agent.name, 'info', `Started ${stageDef.title}`);
+      this.setAgentVisualForProject(bpState, projectId, agent.id, {
+        status: 'working',
+        targetZone: agent.deskZone,
+        currentZone: agent.deskZone,
+        currentTaskId: task.id,
+        progress: 20,
+        carryingItem: null,
+        speech: revisionNote ? 'Applying Boss revision...' : `Working on ${stageDef.title}...`,
+      });
+      this.pushActivityTo(bpState, agent.id, agent.name, 'info', `[${proj.title}] Started ${stageDef.title}`);
       this.persistAndEmit();
 
-      await new Promise((r) => setTimeout(r, 600));
-      if (this.runToken !== myRun) return;
-      agent.progress = 55;
+      await new Promise((r) => setTimeout(r, 500));
+      if (!this.isCurrentProjectRun(projectId, myRun)) return;
+      this.setAgentVisualForProject(bpState, projectId, agent.id, { progress: 55 });
       this.persistAndEmit();
 
       // Generate stage output strictly via Live AI Provider
       let output;
       try {
-        output = await this.produceStageArtifact(proj, task, agent, stageDef, revisionNote);
+        output = await this.produceStageArtifact(bpState, proj, task, agent, stageDef, revisionNote);
       } catch (err) {
-        if (this.runToken !== myRun) return;
+        if (!this.isCurrentProjectRun(projectId, myRun)) return;
         const msg = err instanceof Error ? err.message : 'AI provider request failed';
         const isKeyErr = /no api key|api_key|invalid.*key|unauthorized|401|403/i.test(msg);
         task.status = 'needs_boss_input';
         task.updatedAt = nowIso();
         proj.status = 'paused_approval';
-        agent.status = 'blocked';
-        agent.carryingItem = null;
-        agent.progress = 0;
-        agent.speech = isKeyErr ? 'Missing/invalid API key' : `AI error: ${msg.slice(0, 34)}`;
-        this.pushActivity(agent.id, agent.name, 'guardrail', `Stage "${stageDef.title}" stopped: ${msg}`);
+        this.setAgentVisualForProject(bpState, projectId, agent.id, {
+          status: 'blocked',
+          carryingItem: null,
+          progress: 0,
+          speech: isKeyErr ? 'Missing/invalid API key' : `AI error: ${msg.slice(0, 34)}`,
+        });
+        this.pushActivityTo(bpState, agent.id, agent.name, 'guardrail', `[${proj.title}] "${stageDef.title}" stopped: ${msg}`);
         this.persistAndEmit();
         return;
       }
-      if (this.runToken !== myRun) return;
+      if (!this.isCurrentProjectRun(projectId, myRun)) return;
 
       agent.tokensUsed += output.tokens;
       agent.estimatedCostUsd += output.costUsd;
       proj.totalTokens += output.tokens;
       proj.totalCostUsd += output.costUsd;
-      agent.progress = 100;
+      this.setAgentVisualForProject(bpState, projectId, agent.id, { progress: 100 });
 
       const artId = uid('art');
       const artifact: ProjectArtifact = {
@@ -1091,11 +1671,11 @@ class MobileLocalEngine {
         version: task.revisionCount + 1,
         createdAt: nowIso(),
       };
-      this.state.artifacts.unshift(artifact);
+      bpState.artifacts.unshift(artifact);
       task.artifactId = artId;
 
       if (output.files && output.files.length) {
-        const ws = this.state.workspaces[projectId];
+        const ws = bpState.workspaces[projectId];
         if (ws) {
           const prevMap = new Map(ws.files.map((f) => [f.path, f.content]));
           const newDiffs = output.files.map((f) =>
@@ -1103,12 +1683,12 @@ class MobileLocalEngine {
           );
           ws.files = output.files;
           ws.previewHtml = output.previewHtml;
-          ws.diffs = [...newDiffs, ...ws.diffs].slice(0, 24);
+          ws.diffs = [...newDiffs, ...ws.diffs].slice(0, 36);
         }
       }
 
       if (stageDef.kind === 'qa') {
-        this.runLocalQaChecks(projectId, agent.name);
+        this.runLocalQaChecksOnState(bpState, projectId, agent.name);
       }
 
       // Check Boss Approval Gates
@@ -1119,10 +1699,12 @@ class MobileLocalEngine {
         task.status = 'waiting_approval';
         task.updatedAt = nowIso();
         proj.status = 'paused_approval';
-        agent.status = 'waiting_approval';
-        agent.targetZone = 'ceo-desk';
-        agent.carryingItem = stageDef.title;
-        agent.speech = 'Boss, ready for review!';
+        this.setAgentVisualForProject(bpState, projectId, agent.id, {
+          status: 'waiting_approval',
+          targetZone: 'ceo-desk',
+          carryingItem: stageDef.title,
+          speech: 'Boss, ready for review!',
+        });
 
         const approval: BossApproval = {
           id: uid('appr'),
@@ -1136,8 +1718,14 @@ class MobileLocalEngine {
           status: 'pending',
           createdAt: nowIso(),
         };
-        this.state.approvals.unshift(approval);
-        this.pushActivity(agent.id, agent.name, 'approval', `Walked to CEO Desk requesting approval for ${stageDef.title}`);
+        bpState.approvals.unshift(approval);
+        this.pushActivityTo(
+          bpState,
+          agent.id,
+          agent.name,
+          'approval',
+          `[${proj.title}] Walked to CEO Desk requesting approval for ${stageDef.title}`
+        );
         this.persistAndEmit();
         void this.notifyChatWebhooks(`Approval Needed: ${approval.title}`, approval.summary);
         return;
@@ -1148,39 +1736,54 @@ class MobileLocalEngine {
       task.updatedAt = nowIso();
       const nextTask = projectTasks[i + 1];
       if (nextTask) {
-        const nextAg = this.state.agents.find((a) => a.id === nextTask.assigneeId);
-        agent.status = 'handoff';
-        agent.carryingItem = stageDef.title;
-        agent.targetZone = nextAg?.deskZone ?? agent.deskZone;
-        agent.speech = `Handing off to ${nextAg?.name ?? 'team'}!`;
-        this.pushActivity(agent.id, agent.name, 'handoff', `Handed off ${stageDef.title} to ${nextAg?.name ?? 'next stage'}`);
+        const nextAg = bpState.agents.find((a) => a.id === nextTask.assigneeId);
+        this.setAgentVisualForProject(bpState, projectId, agent.id, {
+          status: 'handoff',
+          carryingItem: stageDef.title,
+          targetZone: nextAg?.deskZone ?? agent.deskZone,
+          speech: `Handing off to ${nextAg?.name ?? 'team'}!`,
+        });
+        this.pushActivityTo(
+          bpState,
+          agent.id,
+          agent.name,
+          'handoff',
+          `[${proj.title}] Handed off ${stageDef.title} to ${nextAg?.name ?? 'next stage'}`
+        );
         this.persistAndEmit();
-        await new Promise((r) => setTimeout(r, 850));
-        if (this.runToken !== myRun) return;
+        await new Promise((r) => setTimeout(r, 700));
+        if (!this.isCurrentProjectRun(projectId, myRun)) return;
       }
 
-      agent.status = 'idle';
-      agent.carryingItem = null;
-      agent.currentTaskId = null;
-      agent.targetZone = agent.deskZone;
-      agent.speech = 'Stage complete!';
+      this.setAgentVisualForProject(bpState, projectId, agent.id, {
+        status: 'idle',
+        carryingItem: null,
+        currentTaskId: null,
+        targetZone: agent.deskZone,
+        speech: 'Stage complete!',
+      });
       this.persistAndEmit();
       revisionNote = undefined;
     }
 
     // All stages done!
     proj.status = 'completed';
-    this.state.agents.forEach((a) => {
-      a.status = 'idle';
-      a.carryingItem = null;
-      a.targetZone = a.deskZone;
+    bpState.agents.forEach((a) => {
+      this.setAgentVisualForProject(bpState, projectId, a.id, {
+        status: 'idle',
+        carryingItem: null,
+        currentTaskId: null,
+        targetZone: a.deskZone,
+        speech: 'Project shipped!',
+      });
     });
-    this.pushActivity(null, this.state.company.name, 'info', `Project shipped: ${proj.title}`);
+    this.pushActivityTo(bpState, null, bpState.company.name, 'info', `[${proj.title}] Project shipped!`);
     this.persistAndEmit();
     void this.notifyChatWebhooks(`Project Shipped: ${proj.title}`, `All stages completed and verified in Mobile Studio.`);
   }
 
   private async produceStageArtifact(
+    bpState: CompanyStateSnapshot,
     proj: ProjectRecord,
     _task: ProjectTask,
     agent: AgentProfile,
@@ -1199,8 +1802,8 @@ class MobileLocalEngine {
     const model =
       agent.modelOverride ||
       (agent.modelTier === 'pro' ? this.state.settings.proModel : this.state.settings.fastModel);
-    const playbookTxt = this.state.playbook.map((r) => `- ${r.rule}`).join('\n');
-    const priorDocs = this.state.artifacts
+    const playbookTxt = bpState.playbook.map((r) => `- ${r.rule}`).join('\n');
+    const priorDocs = bpState.artifacts
       .filter((a) => a.projectId === proj.id)
       .slice(0, 3)
       .reverse()
@@ -1230,7 +1833,7 @@ class MobileLocalEngine {
       };
     }
 
-    const ws = this.state.workspaces[proj.id];
+    const ws = bpState.workspaces[proj.id];
     const qaContext =
       stage.kind === 'qa' && ws?.files.length
         ? `\nWorkspace Files:\n${ws.files.map((f) => `- ${f.path} (${f.content.length} chars)`).join('\n')}`
@@ -1249,8 +1852,8 @@ class MobileLocalEngine {
     return { markdown: res.text, previewHtml: null, tokens: res.tokens, costUsd: res.costUsd };
   }
 
-  private runLocalQaChecks(projectId: string, agentName: string) {
-    const ws = this.state.workspaces[projectId];
+  private runLocalQaChecksOnState(bpState: CompanyStateSnapshot, projectId: string, agentName: string) {
+    const ws = bpState.workspaces[projectId];
     if (!ws) return;
     const errors: string[] = [];
     let checks = 0;
@@ -1307,7 +1910,7 @@ class MobileLocalEngine {
       errors,
       ranAt: nowIso(),
     };
-    this.state.terminalLogs.unshift({
+    bpState.terminalLogs.unshift({
       id: uid('term'),
       projectId,
       agentName,
@@ -1339,7 +1942,7 @@ class MobileLocalEngine {
   }
 
   runWorkspaceTests(projectId: string): CompanyStateSnapshot {
-    this.runLocalQaChecks(projectId, 'Tess');
+    this.runLocalQaChecksOnState(this.state, projectId, 'Tess');
     this.persistAndEmit();
     return this.getSnapshot();
   }
@@ -1349,6 +1952,7 @@ class MobileLocalEngine {
     decision: 'approve' | 'revise',
     bossNote?: string
   ): Promise<CompanyStateSnapshot> {
+    const bpId = this.state.company.blueprintId;
     const appr = this.state.approvals.find((a) => a.id === id);
     if (!appr) throw new Error('Approval not found');
     appr.status = decision === 'approve' ? 'approved' : 'revision_requested';
@@ -1364,16 +1968,18 @@ class MobileLocalEngine {
         task.updatedAt = nowIso();
       }
       if (proj) proj.status = 'active';
-      if (agent) {
-        agent.status = 'idle';
-        agent.carryingItem = null;
-        agent.targetZone = agent.deskZone;
-        agent.speech = 'Approved! Moving ahead.';
+      if (agent && proj) {
+        this.setAgentVisualForProject(this.state, proj.id, agent.id, {
+          status: 'idle',
+          carryingItem: null,
+          targetZone: agent.deskZone,
+          speech: 'Approved! Moving ahead.',
+        });
       }
       this.pushActivity(null, 'You (CEO)', 'approval', `Approved "${appr.title}"`);
       this.persistAndEmit();
       if (task && proj) {
-        void this.runPipelineFromStage(proj.id, task.stageIndex + 1);
+        void this.runPipelineFromStage(bpId, proj.id, task.stageIndex + 1);
       }
     } else {
       const note = (bossNote || 'Polish quality and details').trim();
@@ -1392,7 +1998,7 @@ class MobileLocalEngine {
       this.pushActivity(null, 'You (CEO)', 'approval', `Requested revision ("${note}") — saved to Playbook.`);
       this.persistAndEmit();
       if (task && proj) {
-        void this.runPipelineFromStage(proj.id, task.stageIndex, note);
+        void this.runPipelineFromStage(bpId, proj.id, task.stageIndex, note);
       }
     }
     return this.getSnapshot();

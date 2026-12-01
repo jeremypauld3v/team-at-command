@@ -1,15 +1,18 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Cpu,
+  Database,
+  Download,
   ExternalLink,
   KeyRound,
   Plug,
   RefreshCw,
   Server,
   Smartphone,
+  Upload,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -33,6 +36,14 @@ interface ConnectPanelProps {
   onTestExecution: () => Promise<void>;
   onUpdateIntegration: (provider: IntegrationProvider, patch: IntegrationUpdateInput) => Promise<void>;
   onTestIntegration: (provider: IntegrationProvider) => Promise<string>;
+  storageStats?: {
+    blueprintCount: number;
+    projectCount: number;
+    fileCount: number;
+    storageEngine: string;
+  };
+  onExportBackup?: () => Promise<void>;
+  onImportBackup?: (file: File) => Promise<void>;
 }
 
 const PROVIDER_FORMS: Record<
@@ -96,6 +107,9 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
   onTestExecution,
   onUpdateIntegration,
   onTestIntegration,
+  storageStats,
+  onExportBackup,
+  onImportBackup,
 }) => {
   const exec = state.executionTarget;
   const aiSpec = AI_PROVIDERS[state.settings.aiProvider || 'gemini'];
@@ -112,11 +126,35 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
   const [remoteBaseDir, setRemoteBaseDir] = useState(exec.remoteBaseDir);
   const [testingExec, setTestingExec] = useState(false);
   const [testingAi, setTestingAi] = useState(false);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const [expanded, setExpanded] = useState<IntegrationProvider | null>(null);
   const [fieldDrafts, setFieldDrafts] = useState<Record<string, Record<string, string>>>({});
   const [secretDrafts, setSecretDrafts] = useState<Record<string, Record<string, string>>>({});
   const [busyProvider, setBusyProvider] = useState<string | null>(null);
+
+  const handleExport = async () => {
+    if (!onExportBackup || backupBusy) return;
+    setBackupBusy(true);
+    try {
+      await onExportBackup();
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !onImportBackup) return;
+    setBackupBusy(true);
+    try {
+      await onImportBackup(file);
+    } finally {
+      setBackupBusy(false);
+      e.target.value = '';
+    }
+  };
 
   const handleSaveServerUrl = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -585,7 +623,65 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
         </div>
       </div>
 
-      {/* 3. RECENT DELIVERY LOG */}
+      {/* 4. DATA & BACKUP (ZERO-LOSS STORAGE) */}
+      {(onExportBackup || onImportBackup) && (
+        <div className="connect-card">
+          <div className="connect-card-head">
+            <div>
+              <span className="eyebrow">DATA & BACKUP</span>
+              <h4 className="connect-title">Auto-Save & Project Backup</h4>
+            </div>
+            <span className="status-pill st-ok">
+              <Database size={11} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+              {(storageStats?.storageEngine || 'IndexedDB').toUpperCase()}
+            </span>
+          </div>
+          <p className="connect-sub">
+            All studios (Dev, Agency, Custom), projects, code files, and diffs save automatically
+            with unlimited IndexedDB storage. Export a JSON snapshot anytime for safekeeping.
+          </p>
+          {storageStats && (
+            <div className="ai-meta-chips">
+              <span className="cap-chip">Studios: {storageStats.blueprintCount}</span>
+              <span className="cap-chip">Projects: {storageStats.projectCount}</span>
+              <span className="cap-chip">Files: {storageStats.fileCount}</span>
+            </div>
+          )}
+          <div className="connect-row-actions backup-actions">
+            {onExportBackup && (
+              <button
+                type="button"
+                className="btn-primary-sm"
+                disabled={backupBusy}
+                onClick={handleExport}
+              >
+                <Download size={13} /> {backupBusy ? 'Working...' : 'Export Backup (.json)'}
+              </button>
+            )}
+            {onImportBackup && (
+              <>
+                <input
+                  ref={importInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  style={{ display: 'none' }}
+                  onChange={handleImportFile}
+                />
+                <button
+                  type="button"
+                  className="btn-secondary-sm"
+                  disabled={backupBusy}
+                  onClick={() => importInputRef.current?.click()}
+                >
+                  <Upload size={13} /> Import Backup
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 5. RECENT DELIVERY LOG */}
       {state.integrationLogs.length > 0 && (
         <div className="connect-card">
           <span className="eyebrow">RECENT SYNC & PR LOG</span>

@@ -316,10 +316,20 @@ export class CompanyEngine {
     if (!COMPANY_BLUEPRINTS[blueprintId]) {
       throw new Error(`Unknown blueprint: ${blueprintId}`);
     }
-    const prevSettings = { ...this.state.settings };
-    this.runningProjectIds.clear();
-    this.state = this.createFreshCompany(blueprintId);
-    this.state.settings = prevSettings;
+    if (this.state.company.blueprintId === blueprintId) {
+      return this.getSnapshot();
+    }
+    // Persist current blueprint snapshot before switching so zero progress is ever lost
+    this.persist();
+    const prevSettings = { ...this.state.settings, mode: 'live' as const };
+    const saved = this.db.loadBlueprintState(blueprintId);
+    if (saved?.company && Array.isArray(saved.agents)) {
+      saved.settings = { ...saved.settings, ...prevSettings, mode: 'live' };
+      this.state = saved;
+    } else {
+      this.state = this.createFreshCompany(blueprintId);
+      this.state.settings = prevSettings;
+    }
     this.broadcast();
     return this.getSnapshot();
   }
@@ -547,13 +557,182 @@ export class CompanyEngine {
     const found = this.state.projects.find((p) => p.id === projectId);
     if (!found) throw new Error('Project not found.');
     for (const t of this.state.tasks) {
-      if (t.projectId === projectId && t.status === 'in_progress') {
+      if (t.projectId === projectId && (t.status === 'in_progress' || t.status === 'needs_boss_input')) {
         t.status = 'backlog';
       }
     }
     this.broadcast();
     void this.runProjectPipeline(projectId);
     return this.getSnapshot();
+  }
+
+  deleteProject(projectId: string): CompanyStateSnapshot {
+    this.runningProjectIds.delete(projectId);
+    this.state.projects = this.state.projects.filter((p) => p.id !== projectId);
+    this.state.tasks = this.state.tasks.filter((t) => t.projectId !== projectId);
+    this.state.artifacts = this.state.artifacts.filter((a) => a.projectId !== projectId);
+    this.state.approvals = this.state.approvals.filter((a) => a.projectId !== projectId);
+    this.state.terminalLogs = this.state.terminalLogs.filter((l) => l.projectId !== projectId);
+    delete this.state.workspaces[projectId];
+    if (this.state.activeProjectId === projectId) {
+      this.state.activeProjectId = this.state.projects[0]?.id ?? null;
+    }
+    this.broadcast();
+    return this.getSnapshot();
+  }
+
+  async followUpProject(projectId: string, instruction: string): Promise<CompanyStateSnapshot> {
+    const clean = instruction.trim();
+    if (!clean) throw new Error('Please enter a follow-up instruction.');
+    const project = this.state.projects.find((p) => p.id === projectId);
+    if (!project) throw new Error('Project not found.');
+
+    const activeSpec = AI_PROVIDERS[this.state.settings.aiProvider];
+    if (activeSpec.needsApiKey && !(this.providerKeys[activeSpec.id] || '').trim()) {
+      throw new Error(
+        `Configure your ${activeSpec.label} API key in AI & Keys first (or switch to Local Ollama).`
+      );
+    }
+
+    const existingTasks = this.state.tasks.filter((t) => t.projectId === projectId);
+    const followUpNum = existingTasks.filter((t) => t.title.startsWith('Follow-Up')).length + 1;
+    const builder =
+      this.state.agents.find((a) => a.modelTier === 'pro') ??
+      this.state.agents[this.state.agents.length - 1] ??
+      this.state.agents[0];
+
+    const task: ProjectTask = {
+      id: uid('task'),
+      projectId,
+      stageIndex: existingTasks.length,
+      title: `Follow-Up #${followUpNum}: ${clean.slice(0, 38)}`,
+      description: clean,
+      assigneeId: builder.id,
+      status: 'in_progress',
+      revisionCount: 0,
+      maxRevisions: this.state.settings.maxLoopTurns,
+      artifactId: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    this.state.tasks.push(task);
+    this.state.activeProjectId = projectId;
+    project.status = 'active';
+    builder.status = 'working';
+    builder.currentZone = builder.deskZone;
+    builder.targetZone = builder.deskZone;
+    builder.currentTaskId = task.id;
+    builder.progress = 30;
+    builder.speech = `Iterating: ${clean.slice(0, 28)}...`;
+    this.pushActivity(builder.id, builder.name, 'info', `[${project.title}] Follow-Up #${followUpNum}: "${clean}"`);
+    this.broadcast();
+
+    void this.runFollowUpTask(project, task, builder, clean);
+    return this.getSnapshot();
+  }
+
+  private async runFollowUpTask(
+    project: ProjectRecord,
+    task: ProjectTask,
+    agent: AgentProfile,
+    instruction: string
+  ): Promise<void> {
+    try {
+      const ws = this.ensureWorkspaceState(project.id);
+      const priorArtifacts = this.state.artifacts
+        .filter((a) => a.projectId === project.id)
+        .slice(0, 3)
+        .map((a) => `### ${a.title}\n${a.content.slice(0, 1200)}`)
+        .join('\n\n');
+      const agentAi = this.resolveAgentAi(agent);
+
+      const result = await this.runner.runTask({
+        agent,
+        projectGoal: `${project.goal}\n\nBOSS FOLLOW-UP ITERATION REQUEST:\n${instruction}`,
+        task,
+        priorContext: priorArtifacts,
+        playbook: this.state.playbook,
+        bossRevisionNote: instruction,
+        existingFiles: ws.files.length ? ws.files : undefined,
+        artifactType: 'code-bundle',
+        provider: agentAi.provider,
+        apiKey: agentAi.apiKey,
+        baseUrl: agentAi.baseUrl,
+        preferredModel: agentAi.preferredModel,
+      });
+
+      agent.tokensUsed += result.usage.totalTokens;
+      agent.estimatedCostUsd = Number(
+        (agent.estimatedCostUsd + result.usage.estimatedCostUsd).toFixed(6)
+      );
+      project.totalTokens += result.usage.totalTokens;
+      project.totalCostUsd = Number(
+        (project.totalCostUsd + result.usage.estimatedCostUsd).toFixed(6)
+      );
+
+      let finalFiles = result.files;
+      let finalPreviewHtml = result.previewHtml;
+      if (result.files?.length) {
+        const writeRes = this.workspace.writeProjectFiles(project.id, result.files, agent.name);
+        ws.rootPath = writeRes.rootPath;
+        ws.files = writeRes.writtenFiles;
+        ws.previewHtml = writeRes.previewHtml;
+        if (writeRes.diffs.length) {
+          ws.diffs = [...writeRes.diffs, ...ws.diffs].slice(0, 30);
+        }
+        finalFiles = writeRes.writtenFiles;
+        finalPreviewHtml = writeRes.previewHtml ?? undefined;
+      }
+
+      const artId = uid('art');
+      this.state.artifacts.unshift({
+        id: artId,
+        projectId: project.id,
+        taskId: task.id,
+        authorAgentId: agent.id,
+        title: task.title,
+        type: 'code-bundle',
+        content: result.content,
+        files: finalFiles,
+        previewHtml: finalPreviewHtml,
+        version: this.state.artifacts.filter((a) => a.projectId === project.id).length + 1,
+        createdAt: new Date().toISOString(),
+      });
+      task.artifactId = artId;
+      task.status = 'completed';
+      task.updatedAt = new Date().toISOString();
+
+      // Run QA automatically after direct iteration
+      if (ws.files.length) {
+        try {
+          await this.runWorkspaceTests(project.id);
+        } catch {
+          // non-blocking QA log
+        }
+      }
+
+      const hasPendingTasks = this.state.tasks.some(
+        (t) => t.projectId === project.id && t.status !== 'completed'
+      );
+      project.status = hasPendingTasks ? 'active' : 'completed';
+      agent.status = 'idle';
+      agent.progress = 100;
+      agent.currentTaskId = null;
+      agent.speech = 'Follow-up shipped!';
+      this.pushActivity(agent.id, agent.name, 'info', `[${project.title}] Completed ${task.title}`);
+      this.broadcast();
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Follow-up AI error';
+      const isKeyErr = /no api key|api_key|invalid.*key|unauthorized|401|403/i.test(errMsg);
+      task.status = 'needs_boss_input';
+      task.updatedAt = new Date().toISOString();
+      agent.status = 'blocked';
+      agent.progress = 0;
+      agent.speech = isKeyErr ? 'Missing/invalid API key' : `AI error: ${errMsg.slice(0, 34)}`;
+      this.pushActivity(agent.id, agent.name, 'guardrail', `[${project.title}] ${task.title} stopped: ${errMsg}`);
+      this.broadcast();
+    }
   }
 
   /**
@@ -894,9 +1073,10 @@ export class CompanyEngine {
           });
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : 'AI provider error';
+          const isKeyErr = /no api key|api_key|invalid.*key|unauthorized|401|403/i.test(errMsg);
           task.status = 'needs_boss_input';
           agent.status = 'blocked';
-          agent.speech = 'AI error — check AI & Keys!';
+          agent.speech = isKeyErr ? 'Missing/invalid API key' : `AI error: ${errMsg.slice(0, 34)}`;
           this.pushActivity(agent.id, agent.name, 'guardrail', `Stage "${task.title}" failed: ${errMsg}`);
           this.broadcast();
           return;

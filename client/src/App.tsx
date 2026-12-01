@@ -1,8 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Briefcase,
   Building2,
+  ChevronDown,
   Code2,
+  FolderKanban,
   Inbox,
   Kanban,
   KeyRound,
@@ -10,7 +12,9 @@ import {
   Mic,
   MicOff,
   Plug,
+  Plus,
   Rocket,
+  Sparkles,
   Users,
 } from 'lucide-react';
 import type { BlueprintId, CompanyStateSnapshot } from '../../shared/types';
@@ -28,7 +32,7 @@ import {
 import { OfficeCanvas } from './engine/OfficeCanvas';
 import { WorkPanel, type PanelTab } from './components/WorkPanel';
 import { AgentInspector } from './components/AgentInspector';
-import { HireAgentModal, SettingsModal, StandupModal } from './components/Modals';
+import { HireAgentModal, ProjectsModal, SettingsModal, StandupModal } from './components/Modals';
 
 export function App() {
   const [state, setState] = useState<CompanyStateSnapshot | null>(null);
@@ -37,6 +41,7 @@ export function App() {
   const [serverUrl, setServerUrl] = useState<string>(() => getSavedServerUrl());
   const [connTick, setConnTick] = useState(0);
   const [goalInput, setGoalInput] = useState('');
+  const [commandMode, setCommandMode] = useState<'followup' | 'new'>('new');
   const [launching, setLaunching] = useState(false);
   const [listening, setListening] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -48,12 +53,52 @@ export function App() {
   const [showStandup, setShowStandup] = useState(false);
   const [showHire, setShowHire] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showProjects, setShowProjects] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
+  const [storageStats, setStorageStats] = useState<{
+    blueprintCount: number;
+    projectCount: number;
+    fileCount: number;
+    storageEngine: string;
+  }>();
+
+  const prevProjectIdRef = useRef<string | null>(null);
 
   const notify = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3600);
   };
+
+  // Keep command bar smartly aligned with active project lifecycle without overriding manual "+ New" clicks
+  useEffect(() => {
+    const curId = state?.activeProjectId ?? state?.projects?.[0]?.id ?? null;
+    if (!curId) {
+      prevProjectIdRef.current = null;
+      setCommandMode('new');
+      return;
+    }
+    if (prevProjectIdRef.current !== curId) {
+      prevProjectIdRef.current = curId;
+      setCommandMode('followup');
+    }
+  }, [state?.activeProjectId, state?.projects?.length]);
+
+  // Keep storage metrics fresh for DATA & BACKUP card
+  useEffect(() => {
+    if (!state) return;
+    let cancelled = false;
+    void tacApi
+      .getStorageStats()
+      .then((stats) => {
+        if (!cancelled) setStorageStats(stats);
+      })
+      .catch(() => {
+        // non-critical
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [state?.projects?.length, state?.company?.blueprintId, state?.activeProjectId, state?.activity?.length]);
 
   // Detect mobile soft keyboard via visualViewport so bottom chrome folds cleanly with zero overlap
   useEffect(() => {
@@ -202,25 +247,85 @@ export function App() {
   const budgetCap = isUnlimited ? 0 : Math.max(0.01, state.settings.budgetCapUsd);
   const budgetPct = isUnlimited ? 12 : Math.min(100, Math.round((spentUsd / budgetCap) * 100));
 
+  const effectiveMode: 'followup' | 'new' = activeProject ? commandMode : 'new';
+
+  const activeProjectDotClass = !activeProject
+    ? 'proj-st-paused'
+    : state.approvals.some((a) => a.projectId === activeProject.id && a.status === 'pending') ||
+        activeProject.status === 'paused_approval'
+      ? 'proj-st-approval'
+      : activeProject.status === 'active'
+        ? 'proj-st-running'
+        : activeProject.status === 'completed'
+          ? 'proj-st-completed'
+          : 'proj-st-paused';
+
   const handleLaunchProject = async (e: React.FormEvent) => {
     e.preventDefault();
     const goal = goalInput.trim();
     if (!goal || launching) return;
     setLaunching(true);
     try {
-      const res = await tacApi.startProject(goal);
-      setState(res.state);
-      setGoalInput('');
-      setPanelTab('sprint');
-      notify('Project briefed! Watch your team walk to their desks.');
+      if (effectiveMode === 'followup' && activeProject) {
+        const res = await tacApi.followUpProject(activeProject.id, goal);
+        setState(res.state);
+        setGoalInput('');
+        notify(`Follow-up sent to ${activeProject.title}! Updating files & running QA...`);
+      } else {
+        const res = await tacApi.startProject(goal);
+        setState(res.state);
+        setGoalInput('');
+        setCommandMode('followup');
+        setPanelTab('sprint');
+        notify('Project briefed! Watch your team walk to their desks.');
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Could not start project';
+      const msg = err instanceof Error ? err.message : 'Could not run command';
       notify(msg);
       if (/api key|ai & keys/i.test(msg)) {
         setShowSettings(true);
       }
     } finally {
       setLaunching(false);
+    }
+  };
+
+  const handleSelectProject = async (projectId: string) => {
+    const snap = await tacApi.selectProject(projectId);
+    setState(snap);
+    const chosen = snap.projects.find((p) => p.id === projectId);
+    if (chosen) notify(`Switched to ${chosen.title}`);
+  };
+
+  const handleDeleteProject = async (projectId: string) => {
+    const snap = await tacApi.deleteProject(projectId);
+    setState(snap);
+    notify('Project deleted.');
+  };
+
+  const handleExportBackup = async () => {
+    const payload = await tacApi.exportBackup();
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `tac-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    notify('Backup JSON exported!');
+  };
+
+  const handleImportBackup = async (file: File) => {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const snap = await tacApi.importBackup(parsed);
+      setState(snap);
+      const stats = await tacApi.getStorageStats();
+      setStorageStats(stats);
+      notify(`Backup restored! ${stats.projectCount} projects across ${stats.blueprintCount} studios.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not import backup JSON.');
     }
   };
 
@@ -253,7 +358,7 @@ export function App() {
       const snap = await tacApi.switchBlueprint(bp);
       setState(snap);
       setSelectedAgentId(null);
-      notify(`Switched HQ to ${snap.company.name}`);
+      notify(`Switched to ${snap.company.name} (${snap.projects.length} saved projects)`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Switch failed');
     }
@@ -308,23 +413,16 @@ export function App() {
             </span>
           </span>
 
-          {state.projects.length > 1 && (
-            <select
-              aria-label="Switch Project"
-              className="project-picker"
-              value={activeProject?.id ?? ''}
-              onChange={async (e) => {
-                const snap = await tacApi.selectProject(e.target.value);
-                setState(snap);
-                notify('Switched active project');
-              }}
+          {state.projects.length > 0 && (
+            <button
+              type="button"
+              className="hdr-btn project-picker"
+              onClick={() => setShowProjects(true)}
+              title="Switch or manage saved projects"
             >
-              {state.projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.title.slice(0, 28)}
-                </option>
-              ))}
-            </select>
+              <FolderKanban size={14} />
+              <span>Projects ({state.projects.length})</span>
+            </button>
           )}
         </div>
 
@@ -370,7 +468,7 @@ export function App() {
 
       {/* MAIN DUAL-MODE WORKSPACE */}
       <main className="tac-main">
-        {/* LEFT PANE: 2.5D ISOMETRIC OFFICE + VOICE COMMAND BAR */}
+        {/* LEFT PANE: 2.5D ISOMETRIC OFFICE + SMART FOLLOW-UP / MULTI-PROJECT COMMAND BAR */}
         <section
           className={`office-column ${mobileView === 'office' ? 'mobile-active' : 'mobile-hidden'}`}
           aria-label="Animated 2.5D Isometric Virtual Office"
@@ -407,17 +505,54 @@ export function App() {
               ))}
             </div>
             <div className="office-hint-bar">
-              Tap a teammate to chat/customize · Tap Conference Room for Standup · Drag to pan
+              Tap teammate to chat · Pinch to zoom · Drag to pan · Double-tap to reset
             </div>
           </div>
 
           <div className="command-dock">
+            {activeProject && (
+              <div className="command-meta-bar">
+                <button
+                  type="button"
+                  className="active-proj-pill"
+                  onClick={() => setShowProjects(true)}
+                  title="Switch or manage projects"
+                >
+                  <span className={`proj-status-dot ${activeProjectDotClass}`} />
+                  <span className="active-proj-name">{activeProject.title}</span>
+                  <small>({state.projects.length})</small>
+                  <ChevronDown size={13} style={{ flexShrink: 0, opacity: 0.75 }} />
+                </button>
+
+                <div className="cmd-mode-switch" role="group" aria-label="Command Mode">
+                  <button
+                    type="button"
+                    className={`cmd-mode-btn ${effectiveMode === 'followup' ? 'active' : ''}`}
+                    onClick={() => setCommandMode('followup')}
+                  >
+                    <Sparkles size={11} /> Follow-Up
+                  </button>
+                  <button
+                    type="button"
+                    className={`cmd-mode-btn ${effectiveMode === 'new' ? 'active' : ''}`}
+                    onClick={() => setCommandMode('new')}
+                  >
+                    <Plus size={11} /> New
+                  </button>
+                </div>
+              </div>
+            )}
+
             <form className="command-form" onSubmit={handleLaunchProject}>
               <input
                 id="boss-goal-input"
                 type="text"
                 className="command-input"
-                placeholder="Command your team..."
+                placeholder={
+                  effectiveMode === 'followup' && activeProject
+                    ? `Follow up on "${activeProject.title.slice(0, 24)}"...`
+                    : 'Start a new project command...'
+                }
                 value={goalInput}
                 onFocus={() => {
                   if (window.innerWidth <= 960) setKeyboardOpen(true);
@@ -445,8 +580,18 @@ export function App() {
                 className="btn-launch"
                 disabled={launching || !goalInput.trim()}
               >
-                <Rocket size={16} />
-                <span className="launch-label">{launching ? 'Briefing...' : 'Command Team'}</span>
+                {effectiveMode === 'followup' && activeProject ? (
+                  <Sparkles size={16} />
+                ) : (
+                  <Rocket size={16} />
+                )}
+                <span className="launch-label">
+                  {launching
+                    ? 'Sending...'
+                    : effectiveMode === 'followup' && activeProject
+                      ? 'Follow-Up'
+                      : 'Launch'}
+                </span>
               </button>
             </form>
           </div>
@@ -466,6 +611,8 @@ export function App() {
               setPanelTab(tab);
               if (mobileView !== 'office') setMobileView(tab);
             }}
+            onSelectProject={handleSelectProject}
+            onOpenProjects={() => setShowProjects(true)}
             onResolveApproval={async (id, decision, note) => {
               const snap = await tacApi.resolveApproval(id, decision, note);
               setState(snap);
@@ -539,6 +686,9 @@ export function App() {
             }}
             onSelectAgent={(id) => setSelectedAgentId(id)}
             onOpenHire={() => setShowHire(true)}
+            storageStats={storageStats}
+            onExportBackup={handleExportBackup}
+            onImportBackup={handleImportBackup}
           />
         </div>
       </main>
@@ -631,6 +781,23 @@ export function App() {
       )}
 
       {/* MODALS */}
+      {showProjects && (
+        <ProjectsModal
+          state={state}
+          activeProjectId={activeProject?.id ?? null}
+          onSelect={handleSelectProject}
+          onDelete={handleDeleteProject}
+          onStartNew={() => {
+            setCommandMode('new');
+            setMobileView('office');
+            window.setTimeout(() => {
+              document.getElementById('boss-goal-input')?.focus();
+            }, 80);
+          }}
+          onClose={() => setShowProjects(false)}
+        />
+      )}
+
       {showStandup && (
         <StandupModal
           state={state}

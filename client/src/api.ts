@@ -125,7 +125,9 @@ async function serverRequest<T>(path: string, options?: RequestInit): Promise<T>
 
 async function ensureReady() {
   if (!initialized) {
-    await detectRuntimeMode();
+    await Promise.all([detectRuntimeMode(), mobileEngine.ready()]);
+  } else {
+    await mobileEngine.ready();
   }
 }
 
@@ -159,11 +161,28 @@ export const tacApi = {
     });
   },
 
+  followUpProject: async (projectId: string, instruction: string) => {
+    await ensureReady();
+    if (activeMode === 'standalone') return mobileEngine.followUpProject(projectId, instruction);
+    return serverRequest<{ state: CompanyStateSnapshot }>(`/api/projects/${projectId}/followup`, {
+      method: 'POST',
+      body: JSON.stringify({ instruction }),
+    });
+  },
+
   selectProject: async (projectId: string) => {
     await ensureReady();
     if (activeMode === 'standalone') return mobileEngine.selectProject(projectId);
     return serverRequest<CompanyStateSnapshot>(`/api/projects/${projectId}/select`, {
       method: 'POST',
+    });
+  },
+
+  deleteProject: async (projectId: string) => {
+    await ensureReady();
+    if (activeMode === 'standalone') return mobileEngine.deleteProject(projectId);
+    return serverRequest<CompanyStateSnapshot>(`/api/projects/${projectId}`, {
+      method: 'DELETE',
     });
   },
 
@@ -173,6 +192,21 @@ export const tacApi = {
     return serverRequest<CompanyStateSnapshot>(`/api/projects/${projectId}/resume`, {
       method: 'POST',
     });
+  },
+
+  getStorageStats: async () => {
+    await ensureReady();
+    return mobileEngine.getStorageStats();
+  },
+
+  exportBackup: async () => {
+    await ensureReady();
+    return mobileEngine.exportBackup();
+  },
+
+  importBackup: async (raw: unknown) => {
+    await ensureReady();
+    return mobileEngine.importBackup(raw);
   },
 
   saveWorkspaceFile: async (projectId: string, path: string, content: string) => {

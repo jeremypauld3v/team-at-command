@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  FolderKanban,
   KeyRound,
   Mic,
   MicOff,
+  Plus,
   RefreshCw,
   Trash2,
   UserPlus,
@@ -643,6 +645,158 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </button>
           </div>
         </form>
+      </div>
+    </div>
+  );
+};
+
+/* ================= MULTI-PROJECT SWITCHER MODAL ================= */
+interface ProjectsModalProps {
+  state: CompanyStateSnapshot;
+  activeProjectId: string | null;
+  onSelect: (projectId: string) => Promise<void>;
+  onDelete: (projectId: string) => Promise<void>;
+  onStartNew: () => void;
+  onClose: () => void;
+}
+
+export const ProjectsModal: React.FC<ProjectsModalProps> = ({
+  state,
+  activeProjectId,
+  onSelect,
+  onDelete,
+  onStartNew,
+  onClose,
+}) => {
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const handleSelect = async (projectId: string) => {
+    setBusyId(projectId);
+    try {
+      await onSelect(projectId);
+      onClose();
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDelete = async (e: React.MouseEvent, projectId: string) => {
+    e.stopPropagation();
+    setBusyId(projectId);
+    try {
+      await onDelete(projectId);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Switch Projects">
+      <div className="modal-card">
+        <div className="modal-head">
+          <div className="modal-title-row">
+            <FolderKanban size={18} />
+            <h3>
+              {state.company.name} · Projects ({state.projects.length})
+            </h3>
+          </div>
+          <button type="button" className="icon-btn-muted" onClick={onClose} aria-label="Close">
+            <X size={18} />
+          </button>
+        </div>
+
+        <p className="modal-sub">
+          Switch between projects anytime — running pipelines continue in parallel and every file
+          auto-saves to device storage.
+        </p>
+
+        {state.projects.length === 0 ? (
+          <p className="muted-center">No projects in this studio yet. Start one below!</p>
+        ) : (
+          <div className="proj-card-list">
+            {state.projects.map((p) => {
+              const isSelected = p.id === activeProjectId;
+              const tasks = state.tasks.filter((t) => t.projectId === p.id);
+              const done = tasks.filter((t) => t.status === 'completed').length;
+              const fileCount = state.workspaces?.[p.id]?.files?.length ?? 0;
+              const pendingCount = state.approvals.filter(
+                (a) => a.projectId === p.id && a.status === 'pending'
+              ).length;
+
+              const statusMeta =
+                pendingCount > 0 || p.status === 'paused_approval'
+                  ? { label: 'Needs Approval', cls: 'proj-st-approval' }
+                  : p.status === 'active'
+                    ? { label: 'Running', cls: 'proj-st-running' }
+                    : p.status === 'completed'
+                      ? { label: 'Shipped', cls: 'proj-st-completed' }
+                      : { label: 'Paused', cls: 'proj-st-paused' };
+
+              return (
+                <div
+                  key={p.id}
+                  role="button"
+                  tabIndex={0}
+                  className={`proj-card-item ${isSelected ? 'active' : ''}`}
+                  onClick={() => handleSelect(p.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      void handleSelect(p.id);
+                    }
+                  }}
+                >
+                  <div className="proj-card-top">
+                    <div className="proj-card-title-row">
+                      <span className={`proj-status-dot ${statusMeta.cls}`} />
+                      <strong>{p.title}</strong>
+                    </div>
+                    <div className="proj-card-right">
+                      <span className={`proj-status-pill ${statusMeta.cls}`}>
+                        {statusMeta.label}
+                      </span>
+                      <button
+                        type="button"
+                        className="icon-btn-muted"
+                        title="Delete project"
+                        aria-label={`Delete ${p.title}`}
+                        disabled={busyId === p.id}
+                        onClick={(e) => void handleDelete(e, p.id)}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  </div>
+                  <p className="proj-card-goal">{p.goal}</p>
+                  <div className="proj-card-meta">
+                    <span>
+                      Stages {done}/{tasks.length || 0}
+                    </span>
+                    <span>{fileCount} files</span>
+                    <span>${(p.totalCostUsd ?? 0).toFixed(4)}</span>
+                    {isSelected && <span className="proj-active-badge">ACTIVE</span>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="modal-foot">
+          <button type="button" className="btn-secondary-sm" onClick={onClose}>
+            Close
+          </button>
+          <button
+            type="button"
+            className="btn-primary-sm"
+            onClick={() => {
+              onStartNew();
+              onClose();
+            }}
+          >
+            <Plus size={14} /> Start New Project
+          </button>
+        </div>
       </div>
     </div>
   );
