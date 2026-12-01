@@ -290,7 +290,6 @@ export const HireAgentModal: React.FC<HireModalProps> = ({ onHire, onClose }) =>
 interface SettingsModalProps {
   settings: CompanySettings;
   onSave: (patch: {
-    mode?: 'live' | 'demo';
     aiProvider?: AiProviderId;
     customBaseUrl?: string;
     apiKey?: string;
@@ -317,7 +316,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onTestAi,
   onClose,
 }) => {
-  const [mode, setMode] = useState<'live' | 'demo'>(settings.mode);
   const [aiProvider, setAiProvider] = useState<AiProviderId>(settings.aiProvider || 'gemini');
   const [apiKey, setApiKey] = useState('');
   const [customBaseUrl, setCustomBaseUrl] = useState(settings.customBaseUrl || '');
@@ -393,7 +391,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setSaving(true);
     try {
       await onSave({
-        mode,
         aiProvider,
         customBaseUrl: customBaseUrl.trim(),
         ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
@@ -424,23 +421,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <form className="stacked-form" onSubmit={handleSave}>
-          <div className="segmented-2">
-            <button
-              type="button"
-              className={`seg-btn ${mode === 'live' ? 'active' : ''}`}
-              onClick={() => setMode('live')}
-            >
-              Live AI Engine
-            </button>
-            <button
-              type="button"
-              className={`seg-btn ${mode === 'demo' ? 'active' : ''}`}
-              onClick={() => setMode('demo')}
-            >
-              Demo Simulator ($0)
-            </button>
-          </div>
-
           <div className="mini-field">
             <span>Choose AI Provider</span>
             <div className="provider-grid">
@@ -572,7 +552,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             >
               <RefreshCw size={14} /> {testing ? 'Testing Connection...' : `Test ${spec.shortLabel} Connection`}
             </button>
-            <span className="cap-chip">Keys stay private on server SQLite</span>
+            <span className="cap-chip">Keys stay private locally (never shared)</span>
           </div>
 
           {testBanner && (

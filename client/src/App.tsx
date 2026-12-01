@@ -214,7 +214,11 @@ export function App() {
       setPanelTab('sprint');
       notify('Project briefed! Watch your team walk to their desks.');
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Could not start project');
+      const msg = err instanceof Error ? err.message : 'Could not start project';
+      notify(msg);
+      if (/api key|ai & keys/i.test(msg)) {
+        setShowSettings(true);
+      }
     } finally {
       setLaunching(false);
     }
@@ -332,8 +336,8 @@ export function App() {
             onClick={() => setShowSettings(true)}
           >
             <div className="budget-top">
-              <span className={`mode-dot mode-${state.settings.mode}`}>
-                {state.settings.mode === 'live' ? activeAiSpec.shortLabel : 'DEMO'}
+              <span className={`mode-dot ${state.settings.hasApiKey ? 'mode-live' : 'mode-warn'}`}>
+                {activeAiSpec.shortLabel}
               </span>
               <strong>
                 ${spentUsd.toFixed(4)} / {isUnlimited ? '∞' : `$${budgetCap.toFixed(2)}`}
@@ -605,9 +609,18 @@ export function App() {
           companyProvider={state.settings.aiProvider || 'gemini'}
           onClose={() => setSelectedAgentId(null)}
           onSendChat={async (agentId, msg) => {
-            const res = await tacApi.chatWithAgent(agentId, msg);
-            setState(res.state);
-            return res.reply;
+            try {
+              const res = await tacApi.chatWithAgent(agentId, msg);
+              setState(res.state);
+              return res.reply;
+            } catch (err) {
+              const message = err instanceof Error ? err.message : 'Unable to reply right now.';
+              if (/api key|ai & keys/i.test(message)) {
+                notify(message);
+                setShowSettings(true);
+              }
+              throw err;
+            }
           }}
           onUpdateAgent={async (agentId, patch) => {
             const snap = await tacApi.updateAgent(agentId, patch);
@@ -622,8 +635,17 @@ export function App() {
         <StandupModal
           state={state}
           onStart={async (dir) => {
-            const snap = await tacApi.startStandup(dir);
-            setState(snap);
+            try {
+              const snap = await tacApi.startStandup(dir);
+              setState(snap);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : 'Standup failed';
+              notify(msg);
+              if (/api key|ai & keys/i.test(msg)) {
+                setShowStandup(false);
+                setShowSettings(true);
+              }
+            }
           }}
           onEnd={async () => {
             const snap = await tacApi.endStandup();

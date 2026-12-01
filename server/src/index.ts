@@ -247,9 +247,13 @@ app.delete('/api/playbook/:id', (req, res) => {
 
 // Conference Room Standup
 app.post('/api/standup/start', async (req, res) => {
-  const { directive } = req.body as { directive?: string };
-  const snap = await engine.callStandup(directive);
-  res.json(snap);
+  try {
+    const { directive } = req.body as { directive?: string };
+    const snap = await engine.callStandup(directive);
+    res.json(snap);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Standup failed' });
+  }
 });
 
 app.post('/api/standup/end', (_req, res) => {

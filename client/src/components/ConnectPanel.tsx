@@ -268,20 +268,8 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
             <span className="eyebrow">AI BRAIN & API KEYS</span>
             <h4 className="connect-title">{aiSpec.label}</h4>
           </div>
-          <span
-            className={`status-pill ${
-              state.settings.mode === 'demo'
-                ? 'st-idle'
-                : state.settings.hasApiKey
-                  ? 'st-ok'
-                  : 'st-err'
-            }`}
-          >
-            {state.settings.mode === 'demo'
-              ? 'DEMO MODE'
-              : state.settings.hasApiKey
-                ? `${aiSpec.shortLabel} READY`
-                : 'KEY NEEDED'}
+          <span className={`status-pill ${state.settings.hasApiKey ? 'st-ok' : 'st-err'}`}>
+            {state.settings.hasApiKey ? `${aiSpec.shortLabel} READY` : 'KEY NEEDED'}
           </span>
         </div>
 

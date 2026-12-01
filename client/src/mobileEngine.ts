@@ -408,129 +408,82 @@ function computeDiff(path: string, oldText: string | null, newText: string, auth
   return { path, added, removed, lines: lines.slice(0, 36), timestamp: nowIso(), author };
 }
 
-function buildStarterWorkspaceFiles(goal: string, blueprintId: BlueprintId): CodeFile[] {
-  const safeTitle = (goal || 'TeamAtCommand App').replace(/[<>&"]/g, '').slice(0, 56);
-  const subtitle =
-    blueprintId === 'marketing-agency'
-      ? 'Interactive Campaign Preview · Built by Growth Agency'
-      : blueprintId === 'custom'
-        ? 'Interactive Operations Tracker · Built by Custom HQ'
-        : 'Interactive Web App · Built by Dev Studio';
-
-  return [
-    {
-      path: 'index.html',
-      language: 'html',
-      content: `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${safeTitle}</title>
-  <link rel="stylesheet" href="styles.css" />
-</head>
-<body>
-  <main class="shell">
-    <section class="card">
-      <header class="head">
-        <span class="badge">LIVE BUILD</span>
-        <h1>${safeTitle}</h1>
-        <p>${subtitle}</p>
-      </header>
-      <div id="metrics" class="metrics"></div>
-      <form id="entryForm" class="entry-form">
-        <input id="itemTitle" type="text" placeholder="Add item or milestone..." required />
-        <input id="itemVal" type="number" placeholder="Value" value="100" required />
-        <button type="submit">Add</button>
-      </form>
-      <ul id="itemList" class="item-list"></ul>
-    </section>
-  </main>
-  <script type="module" src="app.js"></script>
-</body>
-</html>`,
-    },
-    {
-      path: 'styles.css',
-      language: 'css',
-      content: `:root { --bg:#181310; --card:#241e18; --ink:#f7f1e8; --muted:#b8aa99; --acc:#f59e0b; --teal:#14b8a6; --bd:#3f342a; }
-* { box-sizing:border-box; }
-body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--ink); padding:14px; }
-.shell { max-width:460px; margin:0 auto; }
-.card { background:var(--card); border:1px solid var(--bd); border-radius:16px; padding:16px; }
-.badge { display:inline-block; font-size:10px; font-weight:800; letter-spacing:.08em; padding:3px 8px; border-radius:99px; background:rgba(20,184,166,.18); color:#5eead4; }
-.head h1 { margin:8px 0 4px; font-size:1.15rem; line-height:1.25; }
-.head p { margin:0 0 14px; font-size:.82rem; color:var(--muted); }
-.metrics { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:12px; }
-.metric { background:#1a1512; border:1px solid var(--bd); border-radius:10px; padding:10px; }
-.metric small { display:block; font-size:.7rem; color:var(--muted); }
-.metric strong { font-size:1.05rem; color:var(--acc); }
-.entry-form { display:flex; gap:6px; margin-bottom:12px; }
-.entry-form input { background:#14100d; border:1px solid var(--bd); color:var(--ink); border-radius:8px; padding:9px; font-size:.85rem; }
-#itemTitle { flex:1; min-width:0; }
-#itemVal { width:78px; }
-.entry-form button { border:none; border-radius:8px; background:var(--teal); color:#0b1918; font-weight:800; padding:0 14px; cursor:pointer; }
-.item-list { list-style:none; padding:0; margin:0; display:grid; gap:6px; }
-.item-list li { display:flex; justify-content:space-between; align-items:center; background:#1c1713; border:1px solid #332a22; border-radius:9px; padding:9px 11px; font-size:.84rem; }`,
-    },
-    {
-      path: 'core.mjs',
-      language: 'javascript',
-      content: `export function summarizeEntries(entries) {
-  const total = entries.reduce((sum, item) => sum + Number(item.value || 0), 0);
-  return { count: entries.length, total };
-}`,
-    },
-    {
-      path: 'app.js',
-      language: 'javascript',
-      content: `import { summarizeEntries } from './core.mjs';
-
-const entries = [
-  { title: 'Phase 1 Deliverable', value: 250 },
-  { title: 'Mobile QA Checklist', value: 150 },
-  { title: 'Launch Readiness', value: 400 },
-];
-
-function render() {
-  const { count, total } = summarizeEntries(entries);
-  const metrics = document.getElementById('metrics');
-  const list = document.getElementById('itemList');
-  if (metrics) {
-    metrics.innerHTML =
-      '<div class="metric"><small>Total Items</small><strong>' + count + '</strong></div>' +
-      '<div class="metric"><small>Total Score</small><strong>' + total.toLocaleString() + '</strong></div>';
-  }
-  if (list) {
-    list.innerHTML = entries
-      .map((e) => '<li><span>' + e.title + '</span><strong>' + Number(e.value).toLocaleString() + '</strong></li>')
-      .join('');
-  }
+function inferLanguageFromPath(filePath: string): string {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'html';
+  if (lower.endsWith('.css')) return 'css';
+  if (lower.endsWith('.js') || lower.endsWith('.mjs')) return 'javascript';
+  if (lower.endsWith('.ts') || lower.endsWith('.tsx')) return 'typescript';
+  if (lower.endsWith('.json')) return 'json';
+  if (lower.endsWith('.md')) return 'markdown';
+  return 'text';
 }
 
-document.getElementById('entryForm')?.addEventListener('submit', (ev) => {
-  ev.preventDefault();
-  const titleEl = document.getElementById('itemTitle');
-  const valEl = document.getElementById('itemVal');
-  if (!titleEl || !valEl || !titleEl.value.trim()) return;
-  entries.unshift({ title: titleEl.value.trim(), value: Number(valEl.value || 0) });
-  titleEl.value = '';
-  render();
-});
+function parseMultiFileCodeResponse(text: string): { summary: string; files: CodeFile[] } {
+  // 1. Try JSON payload {"summary":"...","files":[...]}
+  const jsonMatch = text.match(/\{[\s\S]*\}/);
+  if (jsonMatch) {
+    try {
+      const parsed = JSON.parse(jsonMatch[0]) as { summary?: string; files?: Partial<CodeFile>[] };
+      if (Array.isArray(parsed.files) && parsed.files.length > 0) {
+        const cleanFiles: CodeFile[] = parsed.files
+          .filter((f) => typeof f?.path === 'string' && typeof f?.content === 'string' && f.path.trim().length > 0)
+          .map((f) => ({
+            path: String(f.path).trim().replace(/^\/+/, ''),
+            language: String(f.language || inferLanguageFromPath(String(f.path))),
+            content: String(f.content),
+          }));
+        if (cleanFiles.length > 0) {
+          return {
+            summary: parsed.summary?.trim() || 'Generated live multi-file workspace.',
+            files: cleanFiles,
+          };
+        }
+      }
+    } catch {
+      // Fall through to fenced code block parsing
+    }
+  }
 
-render();`,
-    },
-    {
-      path: 'tests/app.test.mjs',
-      language: 'javascript',
-      content: `import { summarizeEntries } from '../core.mjs';
-// Verifies numeric coercion and totals cleanly
-const result = summarizeEntries([{ value: '120' }, { value: 280 }]);
-if (result.count !== 2 || result.total !== 400) {
-  throw new Error('Expected count=2, total=400');
-}`,
-    },
-  ];
+  // 2. Fallback parser for fenced code blocks (```file:path or ```html / ```css / ```js)
+  const files: CodeFile[] = [];
+  const seen = new Set<string>();
+  const fenceRe = /```([^\n`]*)\n([\s\S]*?)```/g;
+  let match: RegExpExecArray | null;
+  while ((match = fenceRe.exec(text)) !== null) {
+    const meta = (match[1] || '').trim();
+    const content = (match[2] || '').trim();
+    if (!content) continue;
+    let filePath = '';
+    const filePrefix = meta.match(/(?:file:|path:)?\s*([a-zA-Z0-9_./-]+\.[a-zA-Z0-9]+)/);
+    if (filePrefix) {
+      filePath = filePrefix[1].replace(/^\/+/, '');
+    } else if (/^html$/i.test(meta) && !seen.has('index.html')) {
+      filePath = 'index.html';
+    } else if (/^css$/i.test(meta) && !seen.has('styles.css')) {
+      filePath = 'styles.css';
+    } else if (/^(?:js|javascript|mjs)$/i.test(meta) && !seen.has('app.js')) {
+      filePath = 'app.js';
+    }
+    if (filePath && !seen.has(filePath)) {
+      seen.add(filePath);
+      files.push({
+        path: filePath,
+        language: inferLanguageFromPath(filePath),
+        content,
+      });
+    }
+  }
+
+  if (files.length === 0) {
+    throw new Error(
+      'AI response did not include valid code files. Retry or switch to a stronger Pro model in AI & Keys.'
+    );
+  }
+  return {
+    summary: 'Generated live multi-file workspace.',
+    files,
+  };
 }
 
 async function callDirectAiProvider(params: {
@@ -717,13 +670,13 @@ class MobileLocalEngine {
           agentId: null,
           agentName: bp.name,
           type: 'info',
-          message: 'Mobile Studio online! Type a directive below or configure your AI key in AI & Keys.',
+          message: 'Mobile Studio online! Configure your API key in AI & Keys (or pick Local Ollama), then enter a command below.',
         },
       ],
       workspaces: {},
       terminalLogs: [],
       settings: {
-        mode: 'demo',
+        mode: 'live',
         aiProvider: 'gemini',
         customBaseUrl: '',
         hasApiKey: false,
@@ -763,6 +716,9 @@ class MobileLocalEngine {
       if (raw) {
         const parsed = JSON.parse(raw) as CompanyStateSnapshot;
         if (parsed?.company && Array.isArray(parsed.agents)) {
+          if (parsed.settings) {
+            parsed.settings.mode = 'live';
+          }
           // Reset transient walking/working statuses on cold mobile restart
           parsed.agents.forEach((a) => {
             if (a.status === 'working' || a.status === 'thinking' || a.status === 'handoff') {
@@ -782,6 +738,7 @@ class MobileLocalEngine {
   private syncPublicKeys() {
     const prov = this.state.settings.aiProvider || 'gemini';
     const statuses = buildProviderKeyStatuses(this.secrets.aiKeys);
+    this.state.settings.mode = 'live';
     this.state.settings.providerKeys = statuses;
     this.state.settings.hasApiKey = statuses[prov].hasKey;
     this.state.settings.apiKeyMasked = statuses[prov].masked;
@@ -826,7 +783,7 @@ class MobileLocalEngine {
 
   switchBlueprint(blueprintId: BlueprintId): CompanyStateSnapshot {
     this.runToken++;
-    const savedSettings = { ...this.state.settings };
+    const savedSettings = { ...this.state.settings, mode: 'live' as const };
     const savedExec = { ...this.state.executionTarget };
     const savedInt = this.state.integrations;
     this.state = this.createInitialState(blueprintId);
@@ -846,7 +803,6 @@ class MobileLocalEngine {
   }
 
   updateSettings(patch: {
-    mode?: 'live' | 'demo';
     aiProvider?: AiProviderId;
     customBaseUrl?: string;
     apiKey?: string;
@@ -859,6 +815,7 @@ class MobileLocalEngine {
     requireFinalApproval?: boolean;
   }): CompanyStateSnapshot {
     const s = this.state.settings;
+    s.mode = 'live';
     if (patch.aiProvider && AI_PROVIDERS[patch.aiProvider]) {
       s.aiProvider = patch.aiProvider;
     }
@@ -881,7 +838,6 @@ class MobileLocalEngine {
     }
     if (typeof patch.requirePlanApproval === 'boolean') s.requirePlanApproval = patch.requirePlanApproval;
     if (typeof patch.requireFinalApproval === 'boolean') s.requireFinalApproval = patch.requireFinalApproval;
-    if (patch.mode) s.mode = patch.mode;
     this.persistAndEmit();
     return this.getSnapshot();
   }
@@ -925,6 +881,15 @@ class MobileLocalEngine {
   async startProject(goal: string, title?: string): Promise<{ state: CompanyStateSnapshot }> {
     const cleanGoal = goal.trim();
     if (!cleanGoal) throw new Error('Please enter a project command.');
+
+    const prov = this.state.settings.aiProvider || 'gemini';
+    const spec = AI_PROVIDERS[prov];
+    const key = (this.secrets.aiKeys[prov] || '').trim();
+    if (spec.needsApiKey && !key) {
+      throw new Error(
+        `No API key configured for ${spec.label}. Open AI & Keys to paste your API key (or switch to Local Ollama).`
+      );
+    }
 
     const bp = BLUEPRINTS[this.state.company.blueprintId];
     const projectId = uid('proj');
@@ -1030,13 +995,29 @@ class MobileLocalEngine {
       this.pushActivity(agent.id, agent.name, 'info', `Started ${stageDef.title}`);
       this.persistAndEmit();
 
-      await new Promise((r) => setTimeout(r, 900));
+      await new Promise((r) => setTimeout(r, 600));
       if (this.runToken !== myRun) return;
-      agent.progress = 68;
+      agent.progress = 55;
       this.persistAndEmit();
 
-      // Generate stage output (Live AI if enabled & key present, else Demo)
-      const output = await this.produceStageArtifact(proj, task, agent, stageDef, revisionNote);
+      // Generate stage output strictly via Live AI Provider
+      let output;
+      try {
+        output = await this.produceStageArtifact(proj, task, agent, stageDef, revisionNote);
+      } catch (err) {
+        if (this.runToken !== myRun) return;
+        const msg = err instanceof Error ? err.message : 'AI provider request failed';
+        task.status = 'needs_boss_input';
+        task.updatedAt = nowIso();
+        proj.status = 'paused_approval';
+        agent.status = 'blocked';
+        agent.carryingItem = null;
+        agent.progress = 0;
+        agent.speech = 'AI error — check AI & Keys!';
+        this.pushActivity(agent.id, agent.name, 'guardrail', `Stage "${stageDef.title}" stopped: ${msg}`);
+        this.persistAndEmit();
+        return;
+      }
       if (this.runToken !== myRun) return;
 
       agent.tokensUsed += output.tokens;
@@ -1157,91 +1138,55 @@ class MobileLocalEngine {
   ): Promise<{ markdown: string; files?: CodeFile[]; previewHtml: string | null; tokens: number; costUsd: number }> {
     const prov = (agent.providerOverride || this.state.settings.aiProvider) as AiProviderId;
     const spec = AI_PROVIDERS[prov];
-    const key = this.secrets.aiKeys[prov] || '';
-    const canLive = this.state.settings.mode === 'live' && (!spec.needsApiKey || Boolean(key.trim()));
+    const key = (this.secrets.aiKeys[prov] || '').trim();
+    if (spec.needsApiKey && !key) {
+      throw new Error(
+        `No API key configured for ${spec.label}. Open AI & Keys to paste your API key (or switch to Local Ollama).`
+      );
+    }
+
     const model =
       agent.modelOverride ||
       (agent.modelTier === 'pro' ? this.state.settings.proModel : this.state.settings.fastModel);
     const playbookTxt = this.state.playbook.map((r) => `- ${r.rule}`).join('\n');
 
-    if (canLive) {
-      try {
-        if (stage.kind === 'code') {
-          const res = await callDirectAiProvider({
-            provider: prov,
-            apiKey: key,
-            customBaseUrl: this.state.settings.customBaseUrl,
-            model,
-            systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}\nReturn ONLY valid JSON: {"summary":"...","files":[{"path":"index.html","language":"html","content":"..."},{"path":"styles.css","language":"css","content":"..."},{"path":"core.mjs","language":"javascript","content":"..."},{"path":"app.js","language":"javascript","content":"..."}]}`,
-            userPrompt: `Project Goal: ${proj.goal}\nStage: ${stage.title}${revisionNote ? `\nBoss Revision Feedback: ${revisionNote}` : ''}\nBuild a clean, working mobile-friendly interactive app with index.html linking styles.css and app.js.`,
-            maxTokens: 3200,
-          });
-          const jsonMatch = res.text.match(/\{[\s\S]*\}/);
-          if (jsonMatch) {
-            const parsed = JSON.parse(jsonMatch[0]) as { summary?: string; files?: CodeFile[] };
-            if (Array.isArray(parsed.files) && parsed.files.length > 0) {
-              const previewHtml = buildPreviewHtml(parsed.files);
-              return {
-                markdown: `## ${stage.title}\n\n${parsed.summary || 'Generated live multi-file workspace.'}\n\n**Files created:** ${parsed.files.map((f) => `\`${f.path}\``).join(', ')}`,
-                files: parsed.files,
-                previewHtml,
-                tokens: res.tokens,
-                costUsd: res.costUsd,
-              };
-            }
-          }
-          const starter = buildStarterWorkspaceFiles(proj.goal, this.state.company.blueprintId);
-          return {
-            markdown: res.text,
-            files: starter,
-            previewHtml: buildPreviewHtml(starter),
-            tokens: res.tokens,
-            costUsd: res.costUsd,
-          };
-        }
-
-        const res = await callDirectAiProvider({
-          provider: prov,
-          apiKey: key,
-          customBaseUrl: this.state.settings.customBaseUrl,
-          model,
-          systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}`,
-          userPrompt: `Project Goal: ${proj.goal}\nStage: ${stage.title} — ${stage.description}${revisionNote ? `\nBoss Revision Request: ${revisionNote}` : ''}\nProduce a crisp, structured markdown deliverable.`,
-          maxTokens: 1200,
-        });
-        return { markdown: res.text, previewHtml: null, tokens: res.tokens, costUsd: res.costUsd };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Live AI error';
-        this.pushActivity(agent.id, agent.name, 'guardrail', `Live AI fallback (${msg}) — used on-device draft.`);
-      }
-    }
-
-    // Crisp on-device demo output
-    const revLine = revisionNote ? `\n> **Boss Revision Applied:** ${revisionNote}\n` : '';
     if (stage.kind === 'code') {
-      const files = buildStarterWorkspaceFiles(proj.goal, this.state.company.blueprintId);
+      const res = await callDirectAiProvider({
+        provider: prov,
+        apiKey: key,
+        customBaseUrl: this.state.settings.customBaseUrl,
+        model,
+        systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}\nReturn ONLY valid JSON: {"summary":"...","files":[{"path":"index.html","language":"html","content":"..."},{"path":"styles.css","language":"css","content":"..."},{"path":"core.mjs","language":"javascript","content":"..."},{"path":"app.js","language":"javascript","content":"..."}]}`,
+        userPrompt: `Project Goal: ${proj.goal}\nStage: ${stage.title}${revisionNote ? `\nBoss Revision Feedback: ${revisionNote}` : ''}\nBuild a clean, working mobile-friendly interactive app with index.html linking styles.css and app.js.`,
+        maxTokens: 3200,
+      });
+      const parsed = parseMultiFileCodeResponse(res.text);
+      const previewHtml = buildPreviewHtml(parsed.files);
       return {
-        markdown: `## ${stage.title}\n${revLine}\nBuilt a responsive multi-file web app for **${proj.goal}**.\n\n- \`index.html\` — Mobile-first semantic layout\n- \`styles.css\` — Dark studio palette with responsive grid\n- \`core.mjs\` — Pure testable logic module\n- \`app.js\` — Interactive form & live state rendering\n- \`tests/app.test.mjs\` — Automated verification test`,
-        files,
-        previewHtml: buildPreviewHtml(files),
-        tokens: 920,
-        costUsd: 0.0005,
+        markdown: `## ${stage.title}\n\n${parsed.summary}\n\n**Files created:** ${parsed.files.map((f) => `\`${f.path}\``).join(', ')}`,
+        files: parsed.files,
+        previewHtml,
+        tokens: res.tokens,
+        costUsd: res.costUsd,
       };
     }
-    if (stage.kind === 'qa') {
-      return {
-        markdown: `## ${stage.title}\n${revLine}\n- Verified JS syntax and DOM bindings across all workspace files.\n- Confirmed mobile viewport & touch targets pass.\n- Deliverable ready for Boss sign-off.`,
-        previewHtml: null,
-        tokens: 480,
-        costUsd: 0.0002,
-      };
-    }
-    return {
-      markdown: `## ${stage.title} — ${proj.title}\n${revLine}\n### Objective\n${proj.goal}\n\n### Key Decisions (${agent.name} · ${agent.role})\n1. Prioritize mobile usability, speed, and zero-clutter navigation.\n2. Keep state modular and clean for rapid iteration.\n3. Verify deliverables before Boss sign-off.\n\n*Tip: Add your API key in **AI & Keys** to run this stage with live Gemini, OpenAI, Claude, DeepSeek, or OpenRouter models.*`,
-      previewHtml: null,
-      tokens: 420,
-      costUsd: 0.0002,
-    };
+
+    const ws = this.state.workspaces[proj.id];
+    const qaContext =
+      stage.kind === 'qa' && ws?.files.length
+        ? `\nWorkspace Files:\n${ws.files.map((f) => `- ${f.path} (${f.content.length} chars)`).join('\n')}`
+        : '';
+
+    const res = await callDirectAiProvider({
+      provider: prov,
+      apiKey: key,
+      customBaseUrl: this.state.settings.customBaseUrl,
+      model,
+      systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}`,
+      userPrompt: `Project Goal: ${proj.goal}\nStage: ${stage.title} — ${stage.description}${qaContext}${revisionNote ? `\nBoss Revision Request: ${revisionNote}` : ''}\nProduce a crisp, structured markdown deliverable.`,
+      maxTokens: 1200,
+    });
+    return { markdown: res.text, previewHtml: null, tokens: res.tokens, costUsd: res.costUsd };
   }
 
   private runLocalQaChecks(projectId: string, agentName: string) {
@@ -1403,32 +1348,28 @@ class MobileLocalEngine {
     if (!ag) throw new Error('Agent not found');
     const prov = (ag.providerOverride || this.state.settings.aiProvider) as AiProviderId;
     const spec = AI_PROVIDERS[prov];
-    const key = this.secrets.aiKeys[prov] || '';
+    const key = (this.secrets.aiKeys[prov] || '').trim();
+    if (spec.needsApiKey && !key) {
+      throw new Error(
+        `No API key configured for ${spec.label}. Open AI & Keys to paste your API key (or switch to Local Ollama).`
+      );
+    }
     const model =
       ag.modelOverride ||
       (ag.modelTier === 'pro' ? this.state.settings.proModel : this.state.settings.fastModel);
 
-    let reply = '';
-    if (this.state.settings.mode === 'live' && (!spec.needsApiKey || key.trim())) {
-      try {
-        const res = await callDirectAiProvider({
-          provider: prov,
-          apiKey: key,
-          customBaseUrl: this.state.settings.customBaseUrl,
-          model,
-          systemPrompt: `${ag.systemPrompt} Reply concisely as ${ag.name} (${ag.role}) speaking directly to your CEO.`,
-          userPrompt: message,
-          maxTokens: 512,
-        });
-        reply = res.text;
-        ag.tokensUsed += res.tokens;
-        ag.estimatedCostUsd += res.costUsd;
-      } catch (err) {
-        reply = `Copy that, Boss! (${err instanceof Error ? err.message : 'Check AI key in AI & Keys to use live mode.'})`;
-      }
-    } else {
-      reply = `Got it, Boss! As ${ag.role}, I'll prioritize "${message.slice(0, 72)}" on the next sprint step.`;
-    }
+    const res = await callDirectAiProvider({
+      provider: prov,
+      apiKey: key,
+      customBaseUrl: this.state.settings.customBaseUrl,
+      model,
+      systemPrompt: `${ag.systemPrompt} Reply concisely as ${ag.name} (${ag.role}) speaking directly to your CEO.`,
+      userPrompt: message,
+      maxTokens: 512,
+    });
+    const reply = res.text;
+    ag.tokensUsed += res.tokens;
+    ag.estimatedCostUsd += res.costUsd;
 
     ag.speech = reply.slice(0, 36);
     this.pushActivity(ag.id, ag.name, 'chat', `1-on-1: "${message.slice(0, 60)}"`);
@@ -1546,8 +1487,8 @@ class MobileLocalEngine {
   ): Promise<{ result: { status: string; summary: string; externalUrl?: string }; state: CompanyStateSnapshot }> {
     const cfg = this.state.integrations.find((i) => i.provider === provider);
     const bag = this.secrets.integrationSecrets[provider] || {};
-    let status: IntegrationDeliveryLog['status'] = 'dry_run';
-    let summary = `${provider.toUpperCase()} preview verified (add credentials to send live requests).`;
+    let status: IntegrationDeliveryLog['status'] = 'error';
+    let summary = `${provider.toUpperCase()} not configured — add credentials or connect a TAC Server URL first.`;
 
     try {
       if (provider === 'discord' && bag.webhookUrl) {
@@ -1570,6 +1511,17 @@ class MobileLocalEngine {
         if (!res.ok) throw new Error(`Webhook HTTP ${res.status}`);
         status = 'ok';
         summary = 'Delivered live JSON payload to custom webhook!';
+      } else if (provider === 'slack' && bag.webhookUrl) {
+        const res = await fetch(bag.webhookUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: 'TeamAtCommand Mobile connected — live Slack notifications enabled.' }),
+        });
+        if (!res.ok) throw new Error(`Slack HTTP ${res.status}`);
+        status = 'ok';
+        summary = 'Posted live test message to Slack!';
+      } else if (provider === 'github' || provider === 'clickup' || provider === 'trello' || provider === 'linear') {
+        summary = `${provider.toUpperCase()} requires a connected TAC Server URL in Connect tab for live API sync.`;
       }
     } catch (err) {
       status = 'error';
@@ -1597,33 +1549,33 @@ class MobileLocalEngine {
     const gh = this.state.integrations.find((i) => i.provider === 'github');
     const summary =
       gh?.configured && gh.fields.repo
-        ? `Ready to push ${projectId} to ${gh.fields.repo}. Connect a TAC Server URL in Connect tab for full Git branch PR creation.`
-        : 'Dry-run preview: configure GitHub repo + PAT in Connect tab (or connect a TAC Server) to open live PRs.';
+        ? `Connect a TAC Server URL in Connect tab to push ${projectId} and open a live Pull Request on ${gh.fields.repo}.`
+        : 'Configure GitHub repo + PAT and connect a TAC Server URL in Connect tab to open live Pull Requests.';
     this.state.integrationLogs.unshift({
       id: uid('ilog'),
       provider: 'github',
       event: 'github_pr',
-      status: 'dry_run',
+      status: 'error',
       summary,
       timestamp: nowIso(),
     });
     this.persistAndEmit();
-    return { result: { status: 'dry_run', summary }, state: this.getSnapshot() };
+    return { result: { status: 'error', summary }, state: this.getSnapshot() };
   }
 
   async syncPmTools(projectId: string) {
     const enabled = this.state.integrations.filter((i) => i.category === 'pm' && i.enabled);
     const logs = enabled.map((i) => {
-      const summary = `Synced sprint for ${projectId} to ${i.label}.`;
+      const summary = `Connect a TAC Server URL in Connect tab to sync ${projectId} live with ${i.label}.`;
       this.state.integrationLogs.unshift({
         id: uid('ilog'),
         provider: i.provider,
         event: 'sync_pm',
-        status: 'dry_run',
+        status: 'error',
         summary,
         timestamp: nowIso(),
       });
-      return { provider: i.provider, status: 'dry_run' };
+      return { provider: i.provider, status: 'error' };
     });
     this.persistAndEmit();
     return { logs, state: this.getSnapshot() };
@@ -1648,23 +1600,79 @@ class MobileLocalEngine {
   }
 
   async startStandup(directive?: string): Promise<CompanyStateSnapshot> {
-    this.state.standupActive = true;
     const dir = (directive || '').trim();
-    this.state.standupMessages = this.state.agents.map((a) => {
-      a.status = 'meeting';
-      a.targetZone = 'conference';
-      const msg = dir
-        ? `Noted "${dir.slice(0, 48)}" — aligning ${a.department} now.`
-        : `${a.department} is online and ready for your next brief, Boss.`;
-      a.speech = msg.slice(0, 32);
-      return {
-        agentId: a.id,
-        agentName: a.name,
-        role: a.role,
-        message: msg,
-        timestamp: nowIso(),
-      };
-    });
+    const prov = this.state.settings.aiProvider || 'gemini';
+    const spec = AI_PROVIDERS[prov];
+    const key = (this.secrets.aiKeys[prov] || '').trim();
+
+    if (dir && spec.needsApiKey && !key) {
+      throw new Error(
+        `No API key configured for ${spec.label}. Open AI & Keys to paste your API key (or switch to Local Ollama).`
+      );
+    }
+
+    this.state.standupActive = true;
+    const activeProjId = this.state.activeProjectId;
+
+    if (dir) {
+      const messages = await Promise.all(
+        this.state.agents.map(async (a) => {
+          a.status = 'meeting';
+          a.targetZone = 'conference';
+          const agentProv = (a.providerOverride || prov) as AiProviderId;
+          const agentSpec = AI_PROVIDERS[agentProv];
+          const agentKey = (this.secrets.aiKeys[agentProv] || '').trim();
+          const model = a.modelOverride || this.state.settings.fastModel;
+          if (agentSpec.needsApiKey && !agentKey) {
+            throw new Error(`No API key configured for ${agentSpec.label}. Open AI & Keys first.`);
+          }
+          const res = await callDirectAiProvider({
+            provider: agentProv,
+            apiKey: agentKey,
+            customBaseUrl: this.state.settings.customBaseUrl,
+            model,
+            systemPrompt: `${a.systemPrompt} Reply in 1-2 crisp sentences during a quick team standup.`,
+            userPrompt: `Boss standup directive: "${dir}". What is your concrete action plan from ${a.department}?`,
+            maxTokens: 160,
+          });
+          a.tokensUsed += res.tokens;
+          a.estimatedCostUsd += res.costUsd;
+          a.speech = res.text.slice(0, 32);
+          return {
+            agentId: a.id,
+            agentName: a.name,
+            role: a.role,
+            message: res.text,
+            timestamp: nowIso(),
+          };
+        })
+      );
+      this.state.standupMessages = messages;
+    } else {
+      this.state.standupMessages = this.state.agents.map((a) => {
+        a.status = 'meeting';
+        a.targetZone = 'conference';
+        const myTasks = this.state.tasks.filter(
+          (t) => t.assigneeId === a.id && (!activeProjId || t.projectId === activeProjId)
+        );
+        const done = myTasks.filter((t) => t.status === 'completed').length;
+        const active = myTasks.find((t) => t.status === 'in_progress' || t.status === 'waiting_approval');
+        const msg = active
+          ? `Currently on "${active.title}" (${active.status.replace('_', ' ')}). ${done}/${myTasks.length} stages completed.`
+          : myTasks.length > 0
+            ? `Completed ${done}/${myTasks.length} assigned stages in ${a.department}.`
+            : `${a.department} standing by — no active sprint tasks yet.`;
+        a.speech = msg.slice(0, 32);
+        return {
+          agentId: a.id,
+          agentName: a.name,
+          role: a.role,
+          message: msg,
+          timestamp: nowIso(),
+        };
+      });
+    }
+
     this.pushActivity(null, 'Conference Room', 'standup', dir ? `Standup directive: ${dir}` : 'Called team standup');
     this.persistAndEmit();
     return this.getSnapshot();

@@ -292,7 +292,6 @@ export const tacApi = {
   },
 
   updateSettings: async (patch: {
-    mode?: 'live' | 'demo';
     aiProvider?: AiProviderId;
     customBaseUrl?: string;
     apiKey?: string;

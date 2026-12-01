@@ -29,9 +29,6 @@ const MODEL_PRICING_PER_MILLION: Record<string, { input: number; output: number 
   // DeepSeek
   'deepseek-chat': { input: 0.27, output: 1.1 },
   'deepseek-reasoner': { input: 0.55, output: 2.19 },
-  // Local / Demo
-  demo: { input: 0, output: 0 },
-  'demo-sim': { input: 0, output: 0 },
 };
 
 export function estimateTokenCost(

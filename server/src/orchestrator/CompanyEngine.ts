@@ -115,6 +115,7 @@ export class CompanyEngine {
 
   private syncPublicSettings(): void {
     const s = this.state.settings;
+    s.mode = 'live';
     if (!s.aiProvider || !AI_PROVIDERS[s.aiProvider]) {
       s.aiProvider = 'gemini';
     }
@@ -216,7 +217,7 @@ export class CompanyEngine {
       workspaces: {},
       terminalLogs: [],
       settings: {
-        mode: publicKeys[defaultProvider].hasKey ? 'live' : 'demo',
+        mode: 'live',
         aiProvider: defaultProvider,
         customBaseUrl: '',
         hasApiKey: publicKeys[defaultProvider].hasKey,
@@ -324,7 +325,6 @@ export class CompanyEngine {
   }
 
   updateSettings(patch: {
-    mode?: 'live' | 'demo';
     aiProvider?: AiProviderId;
     customBaseUrl?: string;
     apiKey?: string;
@@ -382,7 +382,7 @@ export class CompanyEngine {
       this.state.settings.lastAiTestMessage = '';
     }
 
-    if (patch.mode) this.state.settings.mode = patch.mode;
+    this.state.settings.mode = 'live';
     if (patch.fastModel?.trim()) this.state.settings.fastModel = patch.fastModel.trim();
     if (patch.proModel?.trim()) this.state.settings.proModel = patch.proModel.trim();
     if (typeof patch.budgetCapUsd === 'number' && patch.budgetCapUsd >= 0) {
@@ -408,7 +408,7 @@ export class CompanyEngine {
       null,
       'AI Settings',
       'info',
-      `Updated AI Brain: ${spec.label} (${this.state.settings.fastModel} / ${this.state.settings.proModel}) · ${this.state.settings.mode.toUpperCase()} · Cap ${capLabel}`
+      `Updated AI Brain: ${spec.label} (${this.state.settings.fastModel} / ${this.state.settings.proModel}) · Cap ${capLabel}`
     );
     this.broadcast();
     return this.getSnapshot();
@@ -683,6 +683,13 @@ export class CompanyEngine {
     const cleanGoal = goal.trim();
     if (!cleanGoal) throw new Error('Please enter a project goal.');
 
+    const activeSpec = AI_PROVIDERS[this.state.settings.aiProvider];
+    if (activeSpec.needsApiKey && !(this.providerKeys[activeSpec.id] || '').trim()) {
+      throw new Error(
+        `Configure your ${activeSpec.label} API key in AI & Keys first (or switch to Local Ollama).`
+      );
+    }
+
     const bp = COMPANY_BLUEPRINTS[this.state.company.blueprintId];
     const projectId = uid('proj');
     const title = (customTitle?.trim() || cleanGoal).slice(0, 60);
@@ -794,7 +801,7 @@ export class CompanyEngine {
 
         // Guardrail 1: Check Budget Cap before invoking LLM
         const budget = checkBudgetCap(project.totalCostUsd, this.state.settings.budgetCapUsd);
-        if (!budget.allowed && this.state.settings.mode === 'live') {
+        if (!budget.allowed) {
           project.status = 'paused_budget';
           task.status = 'needs_boss_input';
           agent.status = 'blocked';
@@ -804,7 +811,7 @@ export class CompanyEngine {
             taskId: task.id,
             agentId: agent.id,
             title: `Budget Cap Reached ($${this.state.settings.budgetCapUsd.toFixed(2)})`,
-            summary: `${agent.name} paused before "${task.title}" to protect your API credits. Raise the budget cap or switch to Demo Mode to continue.`,
+            summary: `${agent.name} paused before "${task.title}" to protect your API credits. Raise the budget cap or enable Unlimited in AI & Keys to continue.`,
             artifactId: null,
             type: 'budget_gate',
           });
@@ -869,21 +876,31 @@ export class CompanyEngine {
         const existingWsFiles =
           artifactType === 'code-bundle' ? this.state.workspaces[projectId]?.files : undefined;
 
-        const result = await this.runner.runTask({
-          agent,
-          projectGoal: project.goal,
-          task,
-          priorContext: priorArtifacts + qaVerificationSummaryBlock,
-          playbook: this.state.playbook,
-          bossRevisionNote: i === startIdx ? bossRevisionNote : undefined,
-          existingFiles: existingWsFiles,
-          artifactType,
-          mode: this.state.settings.mode,
-          provider: agentAi.provider,
-          apiKey: agentAi.apiKey,
-          baseUrl: agentAi.baseUrl,
-          preferredModel: agentAi.preferredModel,
-        });
+        let result;
+        try {
+          result = await this.runner.runTask({
+            agent,
+            projectGoal: project.goal,
+            task,
+            priorContext: priorArtifacts + qaVerificationSummaryBlock,
+            playbook: this.state.playbook,
+            bossRevisionNote: i === startIdx ? bossRevisionNote : undefined,
+            existingFiles: existingWsFiles,
+            artifactType,
+            provider: agentAi.provider,
+            apiKey: agentAi.apiKey,
+            baseUrl: agentAi.baseUrl,
+            preferredModel: agentAi.preferredModel,
+          });
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : 'AI provider error';
+          task.status = 'needs_boss_input';
+          agent.status = 'blocked';
+          agent.speech = 'AI error — check AI & Keys!';
+          this.pushActivity(agent.id, agent.name, 'guardrail', `Stage "${task.title}" failed: ${errMsg}`);
+          this.broadcast();
+          return;
+        }
 
         // Update token & cost metrics
         agent.tokensUsed += result.usage.totalTokens;
@@ -1125,7 +1142,7 @@ export class CompanyEngine {
 
       // Check budget cap before calling Dev for an auto-fix
       const budget = checkBudgetCap(project.totalCostUsd, this.state.settings.budgetCapUsd);
-      if (!budget.allowed && this.state.settings.mode === 'live') {
+      if (!budget.allowed) {
         qaTask.status = 'needs_boss_input';
         project.status = 'paused_budget';
         qaAgent.status = 'blocked';
@@ -1171,18 +1188,28 @@ export class CompanyEngine {
       this.broadcast();
 
       const devAi = this.resolveAgentAi(devAgent, 'pro');
-      const fix = await this.runner.fixCodebase({
-        agent: devAgent,
-        projectGoal: project.goal,
-        qaErrors: summary.errors,
-        existingFiles: ws.files,
-        playbook: this.state.playbook,
-        mode: this.state.settings.mode,
-        provider: devAi.provider,
-        apiKey: devAi.apiKey,
-        baseUrl: devAi.baseUrl,
-        preferredModel: devAi.preferredModel,
-      });
+      let fix;
+      try {
+        fix = await this.runner.fixCodebase({
+          agent: devAgent,
+          projectGoal: project.goal,
+          qaErrors: summary.errors,
+          existingFiles: ws.files,
+          playbook: this.state.playbook,
+          provider: devAi.provider,
+          apiKey: devAi.apiKey,
+          baseUrl: devAi.baseUrl,
+          preferredModel: devAi.preferredModel,
+        });
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Auto-fix failed';
+        qaTask.status = 'needs_boss_input';
+        devAgent.status = 'blocked';
+        devAgent.speech = 'Auto-fix error!';
+        this.pushActivity(devAgent.id, devAgent.name, 'guardrail', `Auto-fix failed: ${errMsg}`);
+        this.broadcast();
+        return false;
+      }
 
       devAgent.tokensUsed += fix.usage.totalTokens;
       devAgent.estimatedCostUsd = Number(
@@ -1403,7 +1430,6 @@ export class CompanyEngine {
       message,
       playbook: this.state.playbook,
       projectContext: activeProj ? `${activeProj.title}: ${activeProj.goal}` : '',
-      mode: this.state.settings.mode,
       provider: agentAi.provider,
       apiKey: agentAi.apiKey,
       baseUrl: agentAi.baseUrl,
@@ -1466,17 +1492,14 @@ export class CompanyEngine {
           : `At my desk ready for the next project brief, Boss!`;
 
       const agentAi = this.resolveAgentAi(agent, 'fast');
-      const canCallLive =
-        this.state.settings.mode === 'live' &&
-        (!AI_PROVIDERS[agentAi.provider].needsApiKey || Boolean(agentAi.apiKey));
+      const hasAiCreds = !AI_PROVIDERS[agentAi.provider].needsApiKey || Boolean(agentAi.apiKey);
 
-      if (bossDirective && canCallLive) {
+      if (bossDirective && hasAiCreds) {
         const res = await this.runner.chatWithAgent({
           agent,
           message: `We are in a 1-minute team standup. Give a crisp 1-sentence update addressing Boss's directive: "${bossDirective}"`,
           playbook: this.state.playbook,
           projectContext: activeProj ? `${activeProj.title}: ${activeProj.goal}` : '',
-          mode: this.state.settings.mode,
           provider: agentAi.provider,
           apiKey: agentAi.apiKey,
           baseUrl: agentAi.baseUrl,
@@ -1488,7 +1511,9 @@ export class CompanyEngine {
           (agent.estimatedCostUsd + res.usage.estimatedCostUsd).toFixed(6)
         );
       } else if (bossDirective) {
-        update = `Noted "${bossDirective.slice(0, 48)}"! ${update}`;
+        throw new Error(
+          `Configure your ${AI_PROVIDERS[agentAi.provider].label} API key in AI & Keys first to run live Standup directives.`
+        );
       }
 
       agent.speech = update.slice(0, 68) + (update.length > 68 ? '…' : '');

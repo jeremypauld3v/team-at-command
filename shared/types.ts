@@ -169,7 +169,7 @@ export interface ProviderKeyStatus {
 }
 
 export interface CompanySettings {
-  mode: 'live' | 'demo';
+  mode: 'live';
   aiProvider: AiProviderId;
   customBaseUrl: string;
   hasApiKey: boolean;
