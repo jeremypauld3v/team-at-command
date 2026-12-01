@@ -99,6 +99,9 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
 }) => {
   const exec = state.executionTarget;
   const aiSpec = AI_PROVIDERS[state.settings.aiProvider || 'gemini'];
+  const [runtimeTab, setRuntimeTab] = useState<'device' | 'server'>(
+    runtimeMode === 'server' || Boolean(serverUrl) ? 'server' : 'device'
+  );
   const [serverDraft, setServerDraft] = useState(serverUrl);
   const [connectingServer, setConnectingServer] = useState(false);
   const [serverMsg, setServerMsg] = useState('');
@@ -127,6 +130,8 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
   };
 
   const handleUseStandalone = async () => {
+    setRuntimeTab('device');
+    if (runtimeMode === 'standalone' && !serverUrl) return;
     setConnectingServer(true);
     try {
       setServerDraft('');
@@ -215,57 +220,26 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
     }
   };
 
+  const runtimeBadgeLabel =
+    runtimeMode === 'standalone'
+      ? 'ON-DEVICE'
+      : exec.mode === 'ssh'
+        ? 'REMOTE SSH'
+        : 'SERVER LIVE';
+  const runtimeBadgeClass =
+    runtimeMode === 'server'
+      ? exec.lastTestStatus === 'error'
+        ? 'st-err'
+        : 'st-ok'
+      : 'st-ok';
+
   return (
     <div className="tab-pane">
-      {/* -1. MOBILE APP RUNTIME / REMOTE SERVER BRIDGE */}
+      {/* 1. AI BRAIN & API KEYS CARD (PRIMARY) */}
       <div className="connect-card">
         <div className="connect-card-head">
           <div>
-            <span className="eyebrow">MOBILE RUNTIME</span>
-            <h4 className="connect-title">On-Device or Remote TAC Server</h4>
-          </div>
-          <span className={`status-pill ${runtimeMode === 'server' ? 'st-ok' : 'st-idle'}`}>
-            {runtimeMode === 'server' ? 'SERVER LIVE' : 'ON-DEVICE'}
-          </span>
-        </div>
-
-        <p className="panel-hint" style={{ margin: '0 0 8px' }}>
-          Runs standalone right on your phone with your AI API keys — or paste your PC/VPS TAC Server URL for full Linux &amp; SSH execution.
-        </p>
-
-        <form className="ai-key-row" onSubmit={handleSaveServerUrl}>
-          <input
-            type="url"
-            className="text-input"
-            placeholder="Optional TAC Server URL (e.g. http://192.168.1.50:4175)"
-            value={serverDraft}
-            onChange={(e) => setServerDraft(e.target.value)}
-          />
-          <button type="submit" className="btn-primary-sm" disabled={connectingServer}>
-            <Smartphone size={13} /> {connectingServer ? '...' : 'Connect'}
-          </button>
-        </form>
-
-        {serverUrl && (
-          <div className="connect-row-actions" style={{ marginTop: 6 }}>
-            <button type="button" className="btn-secondary-sm" onClick={handleUseStandalone}>
-              Switch to On-Device Mode
-            </button>
-          </div>
-        )}
-
-        {serverMsg && (
-          <div className="last-msg-line" style={{ marginTop: 6 }}>
-            <span>{serverMsg}</span>
-          </div>
-        )}
-      </div>
-
-      {/* 0. AI BRAIN & API KEYS CARD */}
-      <div className="connect-card">
-        <div className="connect-card-head">
-          <div>
-            <span className="eyebrow">AI BRAIN & API KEYS</span>
+            <span className="eyebrow">AI PROVIDER & API KEYS</span>
             <h4 className="connect-title">{aiSpec.label}</h4>
           </div>
           <span className={`status-pill ${state.settings.hasApiKey ? 'st-ok' : 'st-err'}`}>
@@ -294,7 +268,7 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
 
         <div className="connect-row-actions">
           <button type="button" className="btn-primary-sm" onClick={onOpenAiSettings}>
-            <KeyRound size={14} /> Switch AI & API Keys
+            <KeyRound size={14} /> Switch AI & Keys
           </button>
           <button
             type="button"
@@ -307,131 +281,189 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
         </div>
       </div>
 
-      {/* 1. EXECUTION TARGET: LOCAL VS REMOTE SSH */}
+      {/* 2. UNIFIED RUNTIME & EXECUTION CARD (NO REDUNDANCY) */}
       <div className="connect-card">
         <div className="connect-card-head">
           <div>
-            <span className="eyebrow">EXECUTION ENVIRONMENT</span>
-            <h4 className="connect-title">Where Your Bots Code & Run Tests</h4>
+            <span className="eyebrow">RUNTIME & EXECUTION</span>
+            <h4 className="connect-title">Where Your Team Runs Code</h4>
           </div>
-          <span
-            className={`status-pill ${exec.lastTestStatus === 'ok' ? 'st-ok' : exec.lastTestStatus === 'error' ? 'st-err' : 'st-idle'}`}
-          >
-            {exec.mode === 'local' ? 'LOCAL' : 'REMOTE SSH'}
-          </span>
+          <span className={`status-pill ${runtimeBadgeClass}`}>{runtimeBadgeLabel}</span>
         </div>
 
         <div className="segmented-2">
           <button
             type="button"
-            className={`seg-btn ${exec.mode === 'local' ? 'active' : ''}`}
-            onClick={() => handleSwitchMode('local')}
+            className={`seg-btn ${runtimeTab === 'device' ? 'active' : ''}`}
+            onClick={handleUseStandalone}
           >
-            <Cpu size={14} /> Local Environment
+            <Smartphone size={13} /> On-Device
           </button>
           <button
             type="button"
-            className={`seg-btn ${exec.mode === 'ssh' ? 'active' : ''}`}
-            onClick={() => handleSwitchMode('ssh')}
+            className={`seg-btn ${runtimeTab === 'server' ? 'active' : ''}`}
+            onClick={() => setRuntimeTab('server')}
           >
-            <Server size={14} /> Remote SSH (Linux / VPS)
+            <Server size={13} /> Server / SSH
           </button>
         </div>
 
-        <p className="connect-sub">{exec.lastTestMessage}</p>
-
-        {exec.mode === 'ssh' && (
-          <form className="ssh-form" onSubmit={handleSaveSsh}>
-            <div className="form-grid-2">
-              <label>
-                <span>Host / IP</span>
-                <input
-                  className="text-input"
-                  placeholder="100.x.x.x or vps.domain.com"
-                  value={sshHost}
-                  onChange={(e) => setSshHost(e.target.value)}
-                />
-              </label>
-              <label>
-                <span>Username</span>
-                <input
-                  className="text-input"
-                  placeholder="ubuntu"
-                  value={sshUser}
-                  onChange={(e) => setSshUser(e.target.value)}
-                />
-              </label>
-            </div>
-            <div className="form-grid-2">
-              <label>
-                <span>Port</span>
-                <input
-                  type="number"
-                  className="text-input"
-                  value={sshPort}
-                  onChange={(e) => setSshPort(Number(e.target.value))}
-                />
-              </label>
-              <label>
-                <span>Remote Workspace Folder</span>
-                <input
-                  className="text-input"
-                  placeholder="~/tac-workspaces"
-                  value={remoteBaseDir}
-                  onChange={(e) => setRemoteBaseDir(e.target.value)}
-                />
-              </label>
-            </div>
-            <label>
-              <span>SSH Private Key Path</span>
-              <input
-                className="text-input"
-                placeholder="~/.ssh/id_ed25519"
-                value={sshKeyPath}
-                onChange={(e) => setSshKeyPath(e.target.value)}
-              />
-            </label>
+        {runtimeTab === 'device' ? (
+          <>
+            <p className="connect-sub">
+              Runs directly on your phone using your live AI API keys and built-in JS sandbox QA.
+            </p>
             <div className="connect-row-actions">
-              <button type="submit" className="btn-primary-sm">
-                Save SSH Target
-              </button>
+              <span className="cap-chip">
+                {exec.capabilities.os} · {exec.capabilities.nodeVersion}
+              </span>
               <button
                 type="button"
                 className="btn-secondary-sm"
                 disabled={testingExec}
                 onClick={handleTestExec}
               >
-                <RefreshCw size={13} /> {testingExec ? 'Testing...' : 'Test SSH'}
+                <RefreshCw size={12} /> Verify
               </button>
             </div>
-          </form>
-        )}
+          </>
+        ) : (
+          <>
+            <p className="connect-sub">
+              Connect your PC or Ubuntu VPS TAC Server URL for full Linux shell, Git PRs, and optional SSH target execution.
+            </p>
+            <form className="ai-key-row" onSubmit={handleSaveServerUrl}>
+              <input
+                type="url"
+                className="text-input"
+                placeholder="http://192.168.1.50:4175"
+                value={serverDraft}
+                onChange={(e) => setServerDraft(e.target.value)}
+              />
+              <button type="submit" className="btn-primary-sm" disabled={connectingServer}>
+                {connectingServer ? '...' : 'Connect'}
+              </button>
+            </form>
 
-        {exec.mode === 'local' && (
-          <div className="connect-row-actions">
-            <span className="cap-chip">
-              {exec.capabilities.os} · Node {exec.capabilities.nodeVersion}
-            </span>
-            <button
-              type="button"
-              className="btn-secondary-sm"
-              disabled={testingExec}
-              onClick={handleTestExec}
-            >
-              <RefreshCw size={13} /> Verify Local
-            </button>
-          </div>
+            {serverMsg && (
+              <div className="last-msg-line">
+                <span>{serverMsg}</span>
+              </div>
+            )}
+
+            {runtimeMode === 'server' && (
+              <>
+                <div className="segmented-2">
+                  <button
+                    type="button"
+                    className={`seg-btn ${exec.mode === 'local' ? 'active' : ''}`}
+                    onClick={() => handleSwitchMode('local')}
+                  >
+                    <Cpu size={13} /> Server Local
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn ${exec.mode === 'ssh' ? 'active' : ''}`}
+                    onClick={() => handleSwitchMode('ssh')}
+                  >
+                    <Server size={13} /> Remote SSH
+                  </button>
+                </div>
+
+                {exec.mode === 'ssh' ? (
+                  <form className="ssh-form" onSubmit={handleSaveSsh}>
+                    <div className="form-grid-2">
+                      <label>
+                        <span>Host / IP</span>
+                        <input
+                          className="text-input"
+                          placeholder="100.x.x.x or vps.domain.com"
+                          value={sshHost}
+                          onChange={(e) => setSshHost(e.target.value)}
+                        />
+                      </label>
+                      <label>
+                        <span>Username</span>
+                        <input
+                          className="text-input"
+                          placeholder="ubuntu"
+                          value={sshUser}
+                          onChange={(e) => setSshUser(e.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <div className="form-grid-2">
+                      <label>
+                        <span>Port</span>
+                        <input
+                          type="number"
+                          className="text-input"
+                          value={sshPort}
+                          onChange={(e) => setSshPort(Number(e.target.value))}
+                        />
+                      </label>
+                      <label>
+                        <span>Remote Workspace Folder</span>
+                        <input
+                          className="text-input"
+                          placeholder="~/tac-workspaces"
+                          value={remoteBaseDir}
+                          onChange={(e) => setRemoteBaseDir(e.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <label>
+                      <span>SSH Private Key Path</span>
+                      <input
+                        className="text-input"
+                        placeholder="~/.ssh/id_ed25519"
+                        value={sshKeyPath}
+                        onChange={(e) => setSshKeyPath(e.target.value)}
+                      />
+                    </label>
+                    <div className="connect-row-actions">
+                      <button type="submit" className="btn-primary-sm">
+                        Save SSH
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary-sm"
+                        disabled={testingExec}
+                        onClick={handleTestExec}
+                      >
+                        <RefreshCw size={12} /> {testingExec ? 'Testing...' : 'Test SSH'}
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <div className="connect-row-actions">
+                    <span className="cap-chip">
+                      {exec.capabilities.os} · Node {exec.capabilities.nodeVersion}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-secondary-sm"
+                      disabled={testingExec}
+                      onClick={handleTestExec}
+                    >
+                      <RefreshCw size={12} /> Verify
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </>
         )}
       </div>
 
-      {/* 2. DEV & PM INTEGRATIONS HUB */}
+      {/* 3. DEV & PM INTEGRATIONS HUB */}
       <div className="connect-card">
         <div className="connect-card-head">
           <div>
             <span className="eyebrow">DEV & PM INTEGRATIONS</span>
             <h4 className="connect-title">GitHub, Discord, ClickUp, Trello & More</h4>
           </div>
-          <Plug size={16} className="empty-icon" />
+          <Plug size={15} className="empty-icon" />
         </div>
 
         <div className="integration-list">
@@ -446,7 +478,7 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
                       <strong>{cfg.label}</strong>
                       <span
                         className={`mini-dot ${cfg.configured ? 'dot-green' : 'dot-amber'}`}
-                        title={cfg.configured ? 'Configured' : 'Dry-run only'}
+                        title={cfg.configured ? 'Configured' : 'Not configured'}
                       />
                       <span className="cat-chip">{cfg.category}</span>
                     </div>
@@ -532,7 +564,7 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
                         disabled={busyProvider === cfg.provider}
                         onClick={() => testProvider(cfg.provider)}
                       >
-                        {busyProvider === cfg.provider ? 'Testing...' : 'Test / Dry-Run'}
+                        {busyProvider === cfg.provider ? 'Testing...' : 'Test Connection'}
                       </button>
                     </div>
                     {cfg.lastMessage && (

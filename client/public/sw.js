@@ -1,4 +1,4 @@
-const CACHE = 'tac-mobile-v5';
+const CACHE = 'tac-mobile-v6';
 const CORE = ['./', './index.html', './manifest.json', './icon.svg', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (event) => {

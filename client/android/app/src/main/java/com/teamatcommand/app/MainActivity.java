@@ -11,6 +11,7 @@ public class MainActivity extends BridgeActivity {
         super.onCreate(savedInstanceState);
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebSettings settings = this.bridge.getWebView().getSettings();
+            settings.setTextZoom(100);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 settings.setAlgorithmicDarkeningAllowed(false);
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

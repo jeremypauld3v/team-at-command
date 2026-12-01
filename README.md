@@ -13,7 +13,7 @@
 
 ## Install as Mobile App
 
-1. **Android Native App:** Download `TeamAtCommand-v1.0.3.apk` from the latest GitHub Release and install directly on your Android device.
+1. **Android Native App:** Download `TeamAtCommand-v1.0.4.apk` from the latest GitHub Release and install directly on your Android device.
 2. **Android / iOS PWA:** Open the live GitHub Pages URL in Chrome (Android) or Safari (iPhone) and tap **Add to Home Screen**.
 
 ## Self-Host Optional TAC Backend (PC / Ubuntu / Termux)
