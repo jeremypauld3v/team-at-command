@@ -14,6 +14,8 @@ import {
   FlaskConical,
   FolderKanban,
   GitPullRequest,
+  Globe,
+  History,
   Inbox,
   Kanban,
   Maximize2,
@@ -23,6 +25,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Settings,
   Square,
   Terminal,
   Trash2,
@@ -61,6 +64,9 @@ interface WorkPanelProps {
   onChangeFullscreenPreview?: (open: boolean) => void;
   onSelectProject: (projectId: string) => Promise<void>;
   onOpenProjects: () => void;
+  onOpenProjectSettings?: (projectId: string) => void;
+  onRestoreVersion?: (projectId: string, artifactId: string) => Promise<void>;
+  onPublishPages?: (projectId: string) => Promise<void>;
   onRetryProject?: (projectId: string) => Promise<void>;
   onCancelProject?: (projectId: string) => Promise<void>;
   onAutoFixPreviewErrors?: (projectId: string, errors: string[]) => Promise<void>;
@@ -101,6 +107,9 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
   onChangeFullscreenPreview,
   onSelectProject,
   onOpenProjects,
+  onOpenProjectSettings,
+  onRestoreVersion,
+  onPublishPages,
   onRetryProject,
   onCancelProject,
   onAutoFixPreviewErrors,
@@ -150,6 +159,9 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
   const [savingFile, setSavingFile] = useState(false);
   const [runningTests, setRunningTests] = useState(false);
   const [pushingPr, setPushingPr] = useState(false);
+  const [publishingPages, setPublishingPages] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
   const [syncingPm, setSyncingPm] = useState(false);
   const [newRule, setNewRule] = useState('');
 
@@ -519,88 +531,230 @@ export const WorkPanel: React.FC<WorkPanelProps> = ({
         {activeTab === 'studio' && (
           <div className="tab-pane vault-pane">
             {activeProject && (
-              <div className="vault-header">
-                <div className="vault-title-block">
-                  <span className="eyebrow">
-                    {runtimeMode === 'standalone'
-                      ? 'ON-DEVICE WORKSPACE'
-                      : state.executionTarget.mode === 'ssh'
-                        ? 'SSH REMOTE WORKSPACE'
-                        : 'LOCAL SERVER WORKSPACE'}
-                  </span>
-                  <button
-                    type="button"
-                    className="vault-title-btn"
-                    onClick={onOpenProjects}
-                    title="Switch or manage projects"
-                  >
-                    <h3 className="vault-title">{activeProject.title}</h3>
-                    {state.projects.length > 0 && (
+              <>
+                <div className="vault-header">
+                  <div className="vault-title-block">
+                    <span className="eyebrow">
+                      {activeProject.github?.repo
+                        ? `GITHUB · ${activeProject.github.repo}@${activeProject.github.branch}`
+                        : runtimeMode === 'standalone'
+                          ? 'ON-DEVICE WORKSPACE'
+                          : state.executionTarget.mode === 'ssh'
+                            ? 'SSH REMOTE WORKSPACE'
+                            : 'LOCAL SERVER WORKSPACE'}
+                    </span>
+                    <button
+                      type="button"
+                      className="vault-title-btn"
+                      onClick={onOpenProjects}
+                      title="Switch or manage projects"
+                    >
+                      <h3 className="vault-title">{activeProject.title}</h3>
                       <ChevronDown size={15} style={{ flexShrink: 0, opacity: 0.75 }} />
+                    </button>
+                  </div>
+                  <div className="vault-header-actions">
+                    {workspace?.lastTestRun && (
+                      <button
+                        type="button"
+                        className={`qa-pill ${workspace.lastTestRun.passed ? 'qa-pill-pass' : 'qa-pill-fail'}`}
+                        onClick={() => setStudioSub('terminal')}
+                      >
+                        {workspace.lastTestRun.passed ? (
+                          <CheckCircle2 size={13} />
+                        ) : (
+                          <XCircle size={13} />
+                        )}
+                        <span>
+                          {workspace.lastTestRun.passedChecks}/{workspace.lastTestRun.totalChecks}
+                        </span>
+                      </button>
                     )}
-                  </button>
-                </div>
-                <div className="vault-header-actions">
-                  {workspace?.lastTestRun && (
-                    <button
-                      type="button"
-                      className={`qa-pill ${workspace.lastTestRun.passed ? 'qa-pill-pass' : 'qa-pill-fail'}`}
-                      onClick={() => setStudioSub('terminal')}
-                    >
-                      {workspace.lastTestRun.passed ? (
-                        <CheckCircle2 size={13} />
-                      ) : (
-                        <XCircle size={13} />
+
+                    {onOpenProjectSettings && (
+                      <button
+                        type="button"
+                        className="btn-secondary-sm"
+                        data-testid="studio-project-settings-btn"
+                        onClick={() => onOpenProjectSettings(activeProject.id)}
+                        title="Rename project, set tech stack rules, or bind GitHub repo"
+                      >
+                        <Settings size={13} /> Set
+                      </button>
+                    )}
+
+                    {onRestoreVersion &&
+                      projectArtifacts.some((a) => a.type === 'code-bundle' && a.files?.length) && (
+                        <button
+                          type="button"
+                          className="btn-secondary-sm"
+                          data-testid="studio-history-btn"
+                          onClick={() => setShowHistory((v) => !v)}
+                          title="View version snapshots & roll back"
+                        >
+                          <History size={13} /> v
+                          {
+                            projectArtifacts.filter(
+                              (a) => a.type === 'code-bundle' && a.files?.length
+                            ).length
+                          }
+                        </button>
                       )}
-                      <span>
-                        {workspace.lastTestRun.passedChecks}/{workspace.lastTestRun.totalChecks}
-                      </span>
-                    </button>
-                  )}
-                  {workspaceFiles.length > 0 && (
-                    <button
-                      type="button"
-                      className="btn-secondary-sm"
-                      disabled={pushingPr}
-                      onClick={handlePushPr}
-                      title="Open GitHub Pull Request (or Dry-Run Preview)"
-                    >
-                      <GitPullRequest size={14} /> {pushingPr ? 'PR...' : 'GitHub PR'}
-                    </button>
-                  )}
-                  {(workspaceFiles.length > 0 || projectArtifacts.length > 0) && (
-                    <button
-                      type="button"
-                      className="btn-secondary-sm"
-                      onClick={async () => {
-                        if (runtimeMode === 'server') {
-                          const base = getSavedServerUrl();
-                          window.open(`${base}/api/projects/${activeProject.id}/zip`, '_blank');
-                          return;
+
+                    {workspaceFiles.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn-secondary-sm"
+                        data-testid="studio-github-push-btn"
+                        disabled={pushingPr}
+                        onClick={() => {
+                          if (!activeProject.github?.repo && onOpenProjectSettings) {
+                            onOpenProjectSettings(activeProject.id);
+                            return;
+                          }
+                          void handlePushPr();
+                        }}
+                        title={
+                          activeProject.github?.repo
+                            ? `${activeProject.github.pushMode === 'pr' ? 'Open Pull Request' : 'Direct Commit'} to ${activeProject.github.repo}`
+                            : 'Bind a GitHub repository to push code'
                         }
-                        const { default: JSZip } = await import('jszip');
-                        const zip = new JSZip();
-                        for (const f of workspaceFiles) {
-                          zip.file(f.path, f.content);
-                        }
-                        for (const art of projectArtifacts) {
-                          const slug = art.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32);
-                          zip.file(`docs/${slug}-v${art.version}.md`, art.content);
-                        }
-                        const blob = await zip.generateAsync({ type: 'blob' });
-                        const url = URL.createObjectURL(blob);
-                        const a = document.createElement('a');
-                        a.href = url;
-                        a.download = `${activeProject.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32) || 'tac-project'}.zip`;
-                        a.click();
-                        window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-                      }}
-                    >
-                      <Download size={14} /> ZIP
-                    </button>
-                  )}
+                      >
+                        <GitPullRequest size={14} />{' '}
+                        {pushingPr
+                          ? 'Syncing...'
+                          : !activeProject.github?.repo
+                            ? 'GitHub'
+                            : activeProject.github.pushMode === 'pr'
+                              ? 'Open PR'
+                              : 'Commit'}
+                      </button>
+                    )}
+
+                    {activeProject.github?.livePagesUrl ? (
+                      <a
+                        href={activeProject.github.livePagesUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        data-testid="studio-live-site-link"
+                        className="btn-primary-sm"
+                        style={{ textDecoration: 'none' }}
+                        title="Open hosted GitHub Pages live site"
+                      >
+                        <Globe size={13} /> Live Site
+                      </a>
+                    ) : (
+                      activeProject.github?.repo &&
+                      workspaceFiles.length > 0 &&
+                      onPublishPages && (
+                        <button
+                          type="button"
+                          className="btn-secondary-sm"
+                          data-testid="studio-publish-pages-btn"
+                          disabled={publishingPages}
+                          onClick={async () => {
+                            setPublishingPages(true);
+                            try {
+                              await onPublishPages(activeProject.id);
+                            } finally {
+                              setPublishingPages(false);
+                            }
+                          }}
+                          title="Enable GitHub Pages live URL for this repo"
+                        >
+                          <Globe size={13} /> {publishingPages ? 'Publishing...' : 'Pages'}
+                        </button>
+                      )
+                    )}
+
+                    {(workspaceFiles.length > 0 || projectArtifacts.length > 0) && (
+                      <button
+                        type="button"
+                        className="btn-secondary-sm"
+                        onClick={async () => {
+                          if (runtimeMode === 'server') {
+                            const base = getSavedServerUrl();
+                            window.open(`${base}/api/projects/${activeProject.id}/zip`, '_blank');
+                            return;
+                          }
+                          const { default: JSZip } = await import('jszip');
+                          const zip = new JSZip();
+                          for (const f of workspaceFiles) {
+                            zip.file(f.path, f.content);
+                          }
+                          for (const art of projectArtifacts) {
+                            const slug = art.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32);
+                            zip.file(`docs/${slug}-v${art.version}.md`, art.content);
+                          }
+                          const blob = await zip.generateAsync({ type: 'blob' });
+                          const url = URL.createObjectURL(blob);
+                          const a = document.createElement('a');
+                          a.href = url;
+                          a.download = `${activeProject.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32) || 'tac-project'}.zip`;
+                          a.click();
+                          window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+                        }}
+                      >
+                        <Download size={14} /> ZIP
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
+
+                {showHistory && onRestoreVersion && (
+                  <div className="version-history-drawer" data-testid="version-history-drawer">
+                    <div className="version-history-head">
+                      <span>VERSION SNAPSHOTS (NON-DESTRUCTIVE ROLLBACK)</span>
+                      <button
+                        type="button"
+                        className="icon-btn-muted"
+                        onClick={() => setShowHistory(false)}
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                    <div className="version-history-list">
+                      {projectArtifacts
+                        .filter((a) => a.type === 'code-bundle' && a.files?.length)
+                        .map((art) => (
+                          <div key={art.id} className="version-history-row">
+                            <div className="version-history-info">
+                              <strong>
+                                v{art.version} · {art.title}
+                              </strong>
+                              <small>
+                                {art.files?.length ?? 0} files ·{' '}
+                                {new Date(art.createdAt).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </small>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn-secondary-sm"
+                              data-testid={`restore-ver-${art.version}`}
+                              disabled={restoringId === art.id}
+                              onClick={async () => {
+                                setRestoringId(art.id);
+                                setIsDirty(false);
+                                try {
+                                  await onRestoreVersion(activeProject.id, art.id);
+                                  setShowHistory(false);
+                                } finally {
+                                  setRestoringId(null);
+                                }
+                              }}
+                            >
+                              <RotateCcw size={12} />{' '}
+                              {restoringId === art.id ? 'Restoring...' : `Restore v${art.version}`}
+                            </button>
+                          </div>
+                        ))}
+                    </div>
+                  </div>
+                )}
+              </>
             )}
 
             {activeProject && activeRunningTask && (

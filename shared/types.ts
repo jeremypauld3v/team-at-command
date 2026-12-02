@@ -2,6 +2,8 @@ export type BlueprintId = 'software-dev' | 'marketing-agency' | 'custom';
 
 export type OfficeTheme = 'daylight' | 'golden' | 'night';
 
+export type WeatherMode = 'auto' | 'clear' | 'rain' | 'storm' | 'snow' | 'sakura';
+
 export type AgentStatus =
   | 'idle'
   | 'walking'
@@ -21,7 +23,9 @@ export type ZoneId =
   | 'desk-5'
   | 'conference'
   | 'ceo-desk'
-  | 'lounge';
+  | 'lounge'
+  | 'sleep'
+  | 'gym';
 
 export interface AgentAvatar {
   skin: string;
@@ -180,6 +184,45 @@ export interface ActivityEvent {
   message: string;
 }
 
+export interface ProjectGitHubBinding {
+  repo: string;
+  branch: string;
+  targetPath: string;
+  pushMode: 'commit' | 'pr';
+  livePagesUrl?: string;
+  lastSyncedSha?: string;
+  lastCommitUrl?: string;
+  lastPrUrl?: string;
+  lastSyncedAt?: string;
+}
+
+export interface ProjectSettingsUpdate {
+  title?: string;
+  goal?: string;
+  projectRules?: string;
+  github?: ProjectGitHubBinding | null;
+}
+
+export interface GitHubAccountStatus {
+  connected: boolean;
+  login: string;
+  name?: string;
+  avatarUrl?: string;
+  maskedToken: string;
+}
+
+export interface GitHubRepoSummary {
+  fullName: string;
+  name: string;
+  owner: string;
+  private: boolean;
+  defaultBranch: string;
+  htmlUrl: string;
+  description?: string;
+  hasPages?: boolean;
+  updatedAt: string;
+}
+
 export interface ProjectRecord {
   id: string;
   companyId: string;
@@ -187,6 +230,8 @@ export interface ProjectRecord {
   goal: string;
   status: 'active' | 'paused_budget' | 'paused_approval' | 'completed';
   buildMode?: BuildMode;
+  projectRules?: string;
+  github?: ProjectGitHubBinding;
   attachments?: ImageAttachment[];
   totalTokens: number;
   totalCostUsd: number;

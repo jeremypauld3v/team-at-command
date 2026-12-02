@@ -7,6 +7,7 @@ import {
   Database,
   Download,
   ExternalLink,
+  GitBranch,
   KeyRound,
   Plug,
   RefreshCw,
@@ -18,12 +19,18 @@ import {
 import type {
   CompanyStateSnapshot,
   ExecutionTargetUpdate,
+  GitHubAccountStatus,
   IntegrationConfigPublic,
   IntegrationProvider,
   IntegrationUpdateInput,
 } from '../../../shared/types';
 import { AI_PROVIDERS, getEffortCapabilities } from '../../../shared/aiProviders';
 import type { RuntimeConnectionMode } from '../api';
+import {
+  getGitHubAccountStatus,
+  saveGitHubToken,
+  verifyGitHubToken,
+} from '../githubClient';
 
 interface ConnectPanelProps {
   state: CompanyStateSnapshot;
@@ -133,6 +140,46 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
   const [fieldDrafts, setFieldDrafts] = useState<Record<string, Record<string, string>>>({});
   const [secretDrafts, setSecretDrafts] = useState<Record<string, Record<string, string>>>({});
   const [busyProvider, setBusyProvider] = useState<string | null>(null);
+
+  const [ghAccount, setGhAccount] = useState<GitHubAccountStatus>(() => getGitHubAccountStatus());
+  const [ghTokenDraft, setGhTokenDraft] = useState('');
+  const [ghBusy, setGhBusy] = useState(false);
+  const [ghMsg, setGhMsg] = useState('');
+
+  const activeProj =
+    state.projects.find((p) => p.id === state.activeProjectId) ?? state.projects[0] ?? null;
+  const spentUsd = activeProj?.totalCostUsd ?? 0;
+  const budgetCapLabel =
+    state.settings.budgetCapUsd <= 0 ? '∞ Unlimited' : `$${state.settings.budgetCapUsd.toFixed(2)}`;
+
+  const handleConnectGitHub = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setGhBusy(true);
+    setGhMsg('');
+    try {
+      const tokenToVerify = ghTokenDraft.trim() || undefined;
+      const acct = await verifyGitHubToken(tokenToVerify);
+      setGhAccount(acct);
+      if (ghTokenDraft.trim()) {
+        await onUpdateIntegration('github', {
+          enabled: true,
+          secrets: { token: ghTokenDraft.trim() },
+        });
+        setGhTokenDraft('');
+      }
+      setGhMsg(`Connected as @${acct.login}! Bind repos per project in Studio → ⚙ Set.`);
+    } catch (err) {
+      setGhMsg(err instanceof Error ? err.message : 'GitHub verification failed');
+    } finally {
+      setGhBusy(false);
+    }
+  };
+
+  const handleDisconnectGitHub = () => {
+    saveGitHubToken('');
+    setGhAccount(getGitHubAccountStatus());
+    setGhMsg('Disconnected on-device GitHub token.');
+  };
 
   const handleExport = async () => {
     if (!onExportBackup || backupBusy) return;
@@ -303,6 +350,9 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
           <span className="cap-chip">
             Key: {state.settings.hasApiKey ? state.settings.apiKeyMasked : 'Not configured'}
           </span>
+          <span className="cap-chip">
+            Spend: ${spentUsd.toFixed(4)} / {budgetCapLabel}
+          </span>
         </div>
 
         {state.settings.lastAiTestMessage && (
@@ -329,6 +379,76 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
             <RefreshCw size={13} /> {testingAi ? 'Testing...' : 'Test AI'}
           </button>
         </div>
+      </div>
+
+      {/* 1.5. ON-DEVICE GITHUB ACCOUNT CARD */}
+      <div className="connect-card" data-testid="github-account-card">
+        <div className="connect-card-head">
+          <div>
+            <span className="eyebrow">GITHUB SYNC & LIVE PAGES</span>
+            <h4 className="connect-title">
+              {ghAccount.connected ? `@${ghAccount.login}` : 'Connect GitHub Account'}
+            </h4>
+          </div>
+          <span className={`status-pill ${ghAccount.connected ? 'st-ok' : 'st-warn'}`}>
+            {ghAccount.connected ? 'CONNECTED' : 'PAT NEEDED'}
+          </span>
+        </div>
+
+        <p className="connect-desc">
+          Browse &amp; create repos, import codebases, commit or open PRs, and publish live GitHub Pages sites directly from your phone — no PC server required.
+        </p>
+
+        {ghAccount.maskedToken && (
+          <div className="ai-meta-chips">
+            <span className="cap-chip">Token: {ghAccount.maskedToken}</span>
+            {ghAccount.name && <span className="cap-chip">Account: {ghAccount.name}</span>}
+          </div>
+        )}
+
+        <form className="ssh-form" onSubmit={handleConnectGitHub}>
+          <div className="ai-key-row">
+            <input
+              type="password"
+              className="text-input"
+              data-testid="github-pat-input"
+              placeholder={
+                ghAccount.connected
+                  ? 'Paste new GitHub PAT to replace...'
+                  : 'Paste GitHub PAT (ghp_... or github_pat_... with repo scope)'
+              }
+              value={ghTokenDraft}
+              onChange={(e) => setGhTokenDraft(e.target.value)}
+            />
+            <button
+              type="submit"
+              className="btn-primary-sm"
+              data-testid="github-connect-btn"
+              disabled={ghBusy || (!ghTokenDraft.trim() && !ghAccount.maskedToken)}
+            >
+              <GitBranch size={13} /> {ghBusy ? 'Verifying...' : ghAccount.connected ? 'Verify' : 'Connect'}
+            </button>
+          </div>
+        </form>
+
+        {ghAccount.maskedToken && (
+          <div className="connect-row-actions">
+            <button
+              type="button"
+              className="btn-secondary-sm"
+              onClick={handleDisconnectGitHub}
+            >
+              Disconnect Token
+            </button>
+          </div>
+        )}
+
+        {ghMsg && (
+          <div className="last-msg-line">
+            <CheckCircle2 size={13} className="term-pass-txt" />
+            <span>{ghMsg}</span>
+          </div>
+        )}
       </div>
 
       {/* 2. UNIFIED RUNTIME & EXECUTION CARD (NO REDUNDANCY) */}

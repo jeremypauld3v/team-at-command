@@ -10,16 +10,16 @@ export interface ScreenPoint {
 
 export type FacingDir = 'se' | 'sw' | 'ne' | 'nw';
 
-export const ISO_WORLD_W = 740;
-export const ISO_WORLD_H = 490;
+export const ISO_WORLD_W = 860;
+export const ISO_WORLD_H = 548;
 
-export const TILE_W = 54;
-export const TILE_H = 27;
-export const ORIGIN_X = 346;
-export const ORIGIN_Y = 100;
+export const TILE_W = 52;
+export const TILE_H = 26;
+export const ORIGIN_X = 398;
+export const ORIGIN_Y = 98;
 
-export const GRID_COLS = 14;
-export const GRID_ROWS = 12;
+export const GRID_COLS = 16;
+export const GRID_ROWS = 14;
 
 export function gridToIso(gx: number, gy: number, gz = 0): ScreenPoint {
   return {
@@ -52,10 +52,10 @@ export function drawIsoQuad(
   const p3 = gridToIso(gx, gy + gh, gz);
 
   ctx.beginPath();
-  ctx.moveTo(p0.x, p0.y);
-  ctx.lineTo(p1.x, p1.y);
-  ctx.lineTo(p2.x, p2.y);
-  ctx.lineTo(p3.x, p3.y);
+  ctx.moveTo(Math.round(p0.x), Math.round(p0.y));
+  ctx.lineTo(Math.round(p1.x), Math.round(p1.y));
+  ctx.lineTo(Math.round(p2.x), Math.round(p2.y));
+  ctx.lineTo(Math.round(p3.x), Math.round(p3.y));
   ctx.closePath();
   ctx.fillStyle = fill;
   ctx.fill();
@@ -67,7 +67,7 @@ export function drawIsoQuad(
 }
 
 /**
- * Draws a true 2.5D extruded isometric box (top, left-south, and right-east faces).
+ * Draws a crisp 2.5D extruded pixel-art isometric box (top, SW left, SE right faces + pixel highlight edge).
  */
 export function drawIsoBox(
   ctx: CanvasRenderingContext2D,
@@ -77,43 +77,43 @@ export function drawIsoBox(
   gh: number,
   zBase: number,
   height: number,
-  colors: { top: string; left: string; right: string; outline?: string }
+  colors: { top: string; left: string; right: string; outline?: string; highlight?: string }
 ) {
   const b0 = gridToIso(gx, gy, zBase);
   const b1 = gridToIso(gx + gw, gy, zBase);
   const b2 = gridToIso(gx + gw, gy + gh, zBase);
   const b3 = gridToIso(gx, gy + gh, zBase);
 
-  const t0 = { x: b0.x, y: b0.y - height };
-  const t1 = { x: b1.x, y: b1.y - height };
-  const t2 = { x: b2.x, y: b2.y - height };
-  const t3 = { x: b3.x, y: b3.y - height };
-  const edge = colors.outline ?? 'rgba(26, 18, 13, 0.42)';
+  const t0 = { x: Math.round(b0.x), y: Math.round(b0.y - height) };
+  const t1 = { x: Math.round(b1.x), y: Math.round(b1.y - height) };
+  const t2 = { x: Math.round(b2.x), y: Math.round(b2.y - height) };
+  const t3 = { x: Math.round(b3.x), y: Math.round(b3.y - height) };
+  const edge = colors.outline ?? 'rgba(24, 16, 11, 0.55)';
 
   // Left-front face (gy + gh edge, facing SW)
   ctx.beginPath();
   ctx.moveTo(t3.x, t3.y);
   ctx.lineTo(t2.x, t2.y);
-  ctx.lineTo(b2.x, b2.y);
-  ctx.lineTo(b3.x, b3.y);
+  ctx.lineTo(Math.round(b2.x), Math.round(b2.y));
+  ctx.lineTo(Math.round(b3.x), Math.round(b3.y));
   ctx.closePath();
   ctx.fillStyle = colors.left;
   ctx.fill();
   ctx.strokeStyle = edge;
-  ctx.lineWidth = 0.9;
+  ctx.lineWidth = 1;
   ctx.stroke();
 
   // Right-front face (gx + gw edge, facing SE)
   ctx.beginPath();
   ctx.moveTo(t1.x, t1.y);
   ctx.lineTo(t2.x, t2.y);
-  ctx.lineTo(b2.x, b2.y);
-  ctx.lineTo(b1.x, b1.y);
+  ctx.lineTo(Math.round(b2.x), Math.round(b2.y));
+  ctx.lineTo(Math.round(b1.x), Math.round(b1.y));
   ctx.closePath();
   ctx.fillStyle = colors.right;
   ctx.fill();
   ctx.strokeStyle = edge;
-  ctx.lineWidth = 0.9;
+  ctx.lineWidth = 1;
   ctx.stroke();
 
   // Top face
@@ -126,7 +126,16 @@ export function drawIsoBox(
   ctx.fillStyle = colors.top;
   ctx.fill();
   ctx.strokeStyle = edge;
-  ctx.lineWidth = 0.9;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Crisp pixel specular bevel along front ridge
+  ctx.strokeStyle = colors.highlight ?? 'rgba(255, 248, 235, 0.22)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(t3.x, t3.y);
+  ctx.lineTo(t2.x, t2.y);
+  ctx.lineTo(t1.x, t1.y);
   ctx.stroke();
 }
 

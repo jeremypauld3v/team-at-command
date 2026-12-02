@@ -1,13 +1,16 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   FolderKanban,
+  GitBranch,
   KeyRound,
   Mic,
   MicOff,
   Plus,
   RefreshCw,
+  Settings,
   Trash2,
+  Upload,
   UserPlus,
   Users,
   Volume2,
@@ -17,11 +20,15 @@ import {
 } from 'lucide-react';
 import type {
   AiProviderId,
+  CodeFile,
   CompanySettings,
   CompanyStateSnapshot,
+  ProjectGitHubBinding,
   ReasoningEffort,
 } from '../../../shared/types';
 import { AI_PROVIDERS, AI_PROVIDER_LIST, getEffortCapabilities } from '../../../shared/aiProviders';
+import { extractCodeFilesFromUpload } from '../archiveImport';
+import { pullGitHubRepoFiles } from '../githubClient';
 import { MarkdownView } from './MarkdownView';
 
 /* ================= CONFERENCE ROOM STANDUP MODAL ================= */
@@ -729,12 +736,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
 };
 
-/* ================= MULTI-PROJECT SWITCHER MODAL ================= */
+/* ================= MULTI-PROJECT SWITCHER & IMPORT MODAL ================= */
 interface ProjectsModalProps {
   state: CompanyStateSnapshot;
   activeProjectId: string | null;
   onSelect: (projectId: string) => Promise<void>;
   onDelete: (projectId: string) => Promise<void>;
+  onImportFiles?: (input: {
+    title: string;
+    goal?: string;
+    files: CodeFile[];
+    github?: ProjectGitHubBinding;
+  }) => Promise<void>;
+  onOpenProjectSettings?: (projectId: string) => void;
   onStartNew: () => void;
   onClose: () => void;
 }
@@ -744,10 +758,18 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
   activeProjectId,
   onSelect,
   onDelete,
+  onImportFiles,
+  onOpenProjectSettings,
   onStartNew,
   onClose,
 }) => {
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importErr, setImportErr] = useState<string | null>(null);
+  const [showGhImport, setShowGhImport] = useState(false);
+  const [ghRepoInput, setGhRepoInput] = useState('');
+  const [ghBranchInput, setGhBranchInput] = useState('');
+  const zipInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleSelect = async (projectId: string) => {
     setBusyId(projectId);
@@ -769,9 +791,59 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
     }
   };
 
+  const handleUploadArchiveOrFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || !files.length || !onImportFiles) return;
+    setImportBusy(true);
+    setImportErr(null);
+    try {
+      const extracted = await extractCodeFilesFromUpload(files);
+      await onImportFiles({
+        title: extracted.suggestedTitle,
+        goal: `Imported ${extracted.files.length} files from local upload`,
+        files: extracted.files,
+      });
+      onClose();
+    } catch (err) {
+      setImportErr(err instanceof Error ? err.message : 'Could not import selected files.');
+    } finally {
+      setImportBusy(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleImportFromGitHub = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onImportFiles || !ghRepoInput.trim()) return;
+    setImportBusy(true);
+    setImportErr(null);
+    try {
+      const pulled = await pullGitHubRepoFiles(ghRepoInput.trim(), ghBranchInput.trim() || undefined);
+      const repoShort = pulled.repoFullName.split('/')[1] || pulled.repoFullName;
+      await onImportFiles({
+        title: repoShort.replace(/[-_]+/g, ' '),
+        goal: `Imported from GitHub repository ${pulled.repoFullName} (${pulled.branch})`,
+        files: pulled.files,
+        github: {
+          repo: pulled.repoFullName,
+          branch: pulled.branch,
+          targetPath: '',
+          pushMode: 'commit',
+          lastSyncedSha: pulled.headSha,
+          lastSyncedAt: new Date().toISOString(),
+        },
+      });
+      onClose();
+    } catch (err) {
+      setImportErr(err instanceof Error ? err.message : 'GitHub repository import failed.');
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Switch Projects">
-      <div className="modal-card">
+      <div className="modal-card modal-card-lg">
         <div className="modal-head">
           <div className="modal-title-row">
             <FolderKanban size={18} />
@@ -785,12 +857,80 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
         </div>
 
         <p className="modal-sub">
-          Switch between projects anytime — running pipelines continue in parallel and every file
-          auto-saves to device storage.
+          Switch projects, import an existing <code>.zip</code> or GitHub repo, or configure per-project settings &amp; hosting.
         </p>
 
+        {onImportFiles && (
+          <div className="proj-import-bar">
+            <input
+              ref={zipInputRef}
+              type="file"
+              accept=".zip,.html,.htm,.css,.js,.mjs,.ts,.tsx,.jsx,.json,.md"
+              multiple
+              style={{ display: 'none' }}
+              data-testid="import-zip-input"
+              onChange={handleUploadArchiveOrFiles}
+            />
+            <button
+              type="button"
+              className="btn-secondary-sm"
+              data-testid="import-zip-btn"
+              disabled={importBusy}
+              onClick={() => zipInputRef.current?.click()}
+            >
+              <Upload size={13} /> {importBusy ? 'Importing...' : 'Import .ZIP / Files'}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary-sm"
+              data-testid="import-gh-toggle-btn"
+              disabled={importBusy}
+              onClick={() => setShowGhImport((v) => !v)}
+            >
+              <GitBranch size={13} /> Import GitHub Repo
+            </button>
+          </div>
+        )}
+
+        {showGhImport && (
+          <form className="create-repo-box" onSubmit={handleImportFromGitHub}>
+            <div className="ai-key-row" style={{ flexWrap: 'wrap' }}>
+              <input
+                type="text"
+                className="text-input"
+                placeholder="owner/repo (e.g. jeremypauld3v/my-web-app)"
+                value={ghRepoInput}
+                onChange={(e) => setGhRepoInput(e.target.value)}
+                required
+              />
+              <input
+                type="text"
+                className="text-input"
+                style={{ maxWidth: 110 }}
+                placeholder="main"
+                value={ghBranchInput}
+                onChange={(e) => setGhBranchInput(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="btn-primary-sm"
+                disabled={importBusy || !ghRepoInput.trim()}
+              >
+                {importBusy ? 'Pulling...' : 'Pull Repo'}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {importErr && (
+          <div className="ai-test-banner banner-err" style={{ marginBottom: 8 }}>
+            <XCircle size={14} />
+            <span>{importErr}</span>
+          </div>
+        )}
+
         {state.projects.length === 0 ? (
-          <p className="muted-center">No projects in this studio yet. Start one below!</p>
+          <p className="muted-center">No projects in this studio yet. Start or import one!</p>
         ) : (
           <div className="proj-card-list">
             {state.projects.map((p) => {
@@ -834,6 +974,21 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
                       <span className={`proj-status-pill ${statusMeta.cls}`}>
                         {statusMeta.label}
                       </span>
+                      {onOpenProjectSettings && (
+                        <button
+                          type="button"
+                          className="icon-btn-muted"
+                          title="Set Project & GitHub"
+                          aria-label={`Settings for ${p.title}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onClose();
+                            onOpenProjectSettings(p.id);
+                          }}
+                        >
+                          <Settings size={14} />
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="icon-btn-muted"
@@ -852,6 +1007,7 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
                       Stages {done}/{tasks.length || 0}
                     </span>
                     <span>{fileCount} files</span>
+                    {p.github?.repo && <span>🔗 {p.github.repo}</span>}
                     <span>${(p.totalCostUsd ?? 0).toFixed(4)}</span>
                     {isSelected && <span className="proj-active-badge">ACTIVE</span>}
                   </div>

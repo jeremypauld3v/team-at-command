@@ -18,13 +18,23 @@ import type {
   IntegrationUpdateInput,
   LiveStreamStatus,
   ProjectArtifact,
+  ProjectGitHubBinding,
   ProjectRecord,
+  ProjectSettingsUpdate,
   ProjectTask,
   ProviderKeyStatus,
   ReasoningEffort,
   ZoneId,
 } from '../../shared/types';
 import { AI_PROVIDERS } from '../../shared/aiProviders';
+import {
+  enableGitHubPages,
+  getSavedGitHubToken,
+  pullGitHubRepoFiles,
+  pushFilesToGitHub,
+  saveGitHubToken,
+  verifyGitHubToken,
+} from './githubClient';
 import {
   idbFlush,
   idbGet,
@@ -2022,6 +2032,9 @@ class MobileLocalEngine {
         agent.modelOverride ||
         (agent.modelTier === 'pro' ? this.state.settings.proModel : this.state.settings.fastModel);
       const playbookTxt = bpState.playbook.map((r) => `- ${r.rule}`).join('\n');
+      const projRulesBlock = proj.projectRules?.trim()
+        ? `\nProject-Specific Tech Stack & Rules:\n${proj.projectRules.trim()}`
+        : '';
 
       this.setAgentVisualForProject(bpState, projectId, agent.id, { progress: 55 });
       this.persistAndEmit();
@@ -2032,8 +2045,8 @@ class MobileLocalEngine {
         customBaseUrl: this.state.settings.customBaseUrl,
         model,
         fallbackModel: this.state.settings.fastModel,
-        systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}\nOutput updated multi-file code using fenced blocks with file:<path> headers:\n\`\`\`file:index.html\n...\n\`\`\`\n\`\`\`file:styles.css\n...\n\`\`\`\n\`\`\`file:core.mjs\n...\n\`\`\`\n\`\`\`file:app.js\n...\n\`\`\`\n\`\`\`file:tests/app.test.mjs\n...\n\`\`\``,
-        userPrompt: `Project Goal: ${proj.goal}\nBOSS FOLLOW-UP REQUEST: ${instruction}${existingFilesBlock}\nApply the follow-up cleanly to the existing app. Output full updated contents for every file you modify or add.`,
+        systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}${projRulesBlock}\nOutput updated multi-file code using fenced blocks with file:<path> headers:\n\`\`\`file:index.html\n...\n\`\`\`\n\`\`\`file:styles.css\n...\n\`\`\`\n\`\`\`file:core.mjs\n...\n\`\`\`\n\`\`\`file:app.js\n...\n\`\`\`\n\`\`\`file:tests/app.test.mjs\n...\n\`\`\``,
+        userPrompt: `Project Goal: ${proj.goal}${projRulesBlock}\nBOSS FOLLOW-UP REQUEST: ${instruction}${existingFilesBlock}\nApply the follow-up cleanly to the existing app. Output full updated contents for every file you modify or add.`,
         attachments: attachments ?? task.attachments,
         maxTokens: 12288,
         reasoningEffort: this.state.settings.reasoningEffort,
@@ -2067,19 +2080,21 @@ class MobileLocalEngine {
       parsed.files.forEach((f) => {
         const prev = mergedMap.get(f.path)?.content ?? null;
         newDiffs.push(computeDiff(f.path, prev, f.content, agent.name));
-        mergedMap.set(f.path, f);
+        mergedMap.set(f.path, { ...f });
       });
       const mergedFiles = Array.from(mergedMap.values());
       const previewHtml = buildPreviewHtml(mergedFiles);
 
       if (ws) {
-        ws.files = mergedFiles;
+        ws.files = mergedFiles.map((f) => ({ ...f }));
         ws.previewHtml = previewHtml;
         ws.diffs = [...newDiffs, ...ws.diffs].slice(0, 40);
       }
 
       const artId = uid('art');
-      const existingCount = bpState.artifacts.filter((a) => a.projectId === projectId).length;
+      const codeBundleCount = bpState.artifacts.filter(
+        (a) => a.projectId === projectId && a.type === 'code-bundle'
+      ).length;
       bpState.artifacts.unshift({
         id: artId,
         projectId,
@@ -2088,9 +2103,9 @@ class MobileLocalEngine {
         title: task.title,
         type: 'code-bundle',
         content: `## ${task.title}\n\n${parsed.summary}\n\n**Model:** \`${res.modelUsed}\`\n**Updated files:** ${parsed.files.map((f) => `\`${f.path}\``).join(', ')}`,
-        files: mergedFiles,
+        files: mergedFiles.map((f) => ({ ...f })),
         previewHtml: previewHtml ?? undefined,
-        version: existingCount + 1,
+        version: codeBundleCount + 1,
         createdAt: nowIso(),
       });
       task.artifactId = artId;
@@ -2313,17 +2328,29 @@ class MobileLocalEngine {
       this.setAgentVisualForProject(bpState, projectId, agent.id, { progress: 100 });
 
       const artId = uid('art');
+      const artifactType =
+        stageDef.kind === 'code'
+          ? 'code-bundle'
+          : stageDef.kind === 'qa'
+            ? 'qa-report'
+            : stageDef.kind === 'plan'
+              ? 'plan'
+              : 'markdown';
+      const codeVer =
+        artifactType === 'code-bundle'
+          ? bpState.artifacts.filter((a) => a.projectId === projectId && a.type === 'code-bundle').length + 1
+          : task.revisionCount + 1;
       const artifact: ProjectArtifact = {
         id: artId,
         projectId,
         taskId: task.id,
         authorAgentId: agent.id,
         title: stageDef.title,
-        type: stageDef.kind === 'code' ? 'code-bundle' : stageDef.kind === 'qa' ? 'qa-report' : stageDef.kind === 'plan' ? 'plan' : 'markdown',
+        type: artifactType,
         content: output.markdown,
-        files: output.files,
+        files: output.files ? output.files.map((f) => ({ ...f })) : undefined,
         previewHtml: output.previewHtml ?? undefined,
-        version: task.revisionCount + 1,
+        version: codeVer,
         createdAt: nowIso(),
       };
       bpState.artifacts.unshift(artifact);
@@ -2336,7 +2363,7 @@ class MobileLocalEngine {
           const newDiffs = output.files.map((f) =>
             computeDiff(f.path, prevMap.get(f.path) ?? null, f.content, agent.name)
           );
-          ws.files = output.files;
+          ws.files = output.files.map((f) => ({ ...f }));
           ws.previewHtml = output.previewHtml;
           ws.diffs = [...newDiffs, ...ws.diffs].slice(0, 36);
         }
@@ -2453,6 +2480,9 @@ class MobileLocalEngine {
       agent.modelOverride ||
       (agent.modelTier === 'pro' ? this.state.settings.proModel : this.state.settings.fastModel);
     const playbookTxt = bpState.playbook.map((r) => `- ${r.rule}`).join('\n');
+    const projRulesBlock = proj.projectRules?.trim()
+      ? `\nProject-Specific Tech Stack & Rules:\n${proj.projectRules.trim()}`
+      : '';
     const priorDocs = bpState.artifacts
       .filter((a) => a.projectId === proj.id)
       .slice(0, 3)
@@ -2469,8 +2499,8 @@ class MobileLocalEngine {
         customBaseUrl: this.state.settings.customBaseUrl,
         model,
         fallbackModel: this.state.settings.fastModel,
-        systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}\nOutput complete working multi-file code using fenced blocks with file:<path> headers:\n\`\`\`file:index.html\n...\n\`\`\`\n\`\`\`file:styles.css\n...\n\`\`\`\n\`\`\`file:core.mjs\n...\n\`\`\`\n\`\`\`file:app.js\n...\n\`\`\`\n\`\`\`file:tests/app.test.mjs\n...\n\`\`\``,
-        userPrompt: `Project Goal: ${proj.goal}\nStage: ${stage.title}${priorContext}${revisionNote ? `\nBoss Revision Feedback: ${revisionNote}` : ''}\nBuild a complete, working, mobile-first interactive web app where index.html links styles.css and app.js, core.mjs exports pure testable functions, and tests/app.test.mjs verifies core.mjs with simple if/throw assertions (no external imports other than ../core.mjs).`,
+        systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}${projRulesBlock}\nOutput complete working multi-file code using fenced blocks with file:<path> headers:\n\`\`\`file:index.html\n...\n\`\`\`\n\`\`\`file:styles.css\n...\n\`\`\`\n\`\`\`file:core.mjs\n...\n\`\`\`\n\`\`\`file:app.js\n...\n\`\`\`\n\`\`\`file:tests/app.test.mjs\n...\n\`\`\``,
+        userPrompt: `Project Goal: ${proj.goal}${projRulesBlock}\nStage: ${stage.title}${priorContext}${revisionNote ? `\nBoss Revision Feedback: ${revisionNote}` : ''}\nBuild a complete, working, mobile-first interactive web app where index.html links styles.css and app.js, core.mjs exports pure testable functions, and tests/app.test.mjs verifies core.mjs with simple if/throw assertions (no external imports other than ../core.mjs).`,
         attachments: stageAttachments,
         maxTokens: 12288,
         reasoningEffort: this.state.settings.reasoningEffort,
@@ -2511,8 +2541,8 @@ class MobileLocalEngine {
       customBaseUrl: this.state.settings.customBaseUrl,
       model,
       fallbackModel: this.state.settings.fastModel,
-      systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}`,
-      userPrompt: `Project Goal: ${proj.goal}\nStage: ${stage.title} — ${stage.description}${priorContext}${qaContext}${revisionNote ? `\nBoss Revision Request: ${revisionNote}` : ''}\nProduce a crisp, structured markdown deliverable (max ~350 words).`,
+      systemPrompt: `${agent.systemPrompt}\nCompany Playbook:\n${playbookTxt}${projRulesBlock}`,
+      userPrompt: `Project Goal: ${proj.goal}${projRulesBlock}\nStage: ${stage.title} — ${stage.description}${priorContext}${qaContext}${revisionNote ? `\nBoss Revision Request: ${revisionNote}` : ''}\nProduce a crisp, structured markdown deliverable (max ~350 words).`,
       attachments: stage.kind === 'plan' ? stageAttachments : undefined,
       maxTokens: 6144,
       reasoningEffort: this.state.settings.reasoningEffort,
@@ -2716,14 +2746,17 @@ class MobileLocalEngine {
       });
 
       try {
+        const projRulesBlock = proj.projectRules?.trim()
+          ? `\nProject-Specific Tech Stack & Rules:\n${proj.projectRules.trim()}`
+          : '';
         const fixRes = await callDirectAiWithFallback({
           provider: prov,
           apiKey: key,
           customBaseUrl: this.state.settings.customBaseUrl,
           model,
           fallbackModel: this.state.settings.fastModel,
-          systemPrompt: `${devAgent.systemPrompt}\nFix every QA error and output complete corrected files using \`\`\`file:<path>\`\`\` blocks.`,
-          userPrompt: `Project Goal: ${proj.goal}\n\nQA ERRORS TO FIX:\n${errorsTxt}\n\nCURRENT WORKSPACE FILES:\n${filesDump}\n\nOutput the full corrected content for every file that needs fixing or creation.`,
+          systemPrompt: `${devAgent.systemPrompt}${projRulesBlock}\nFix every QA error and output complete corrected files using \`\`\`file:<path>\`\`\` blocks.`,
+          userPrompt: `Project Goal: ${proj.goal}${projRulesBlock}\n\nQA ERRORS TO FIX:\n${errorsTxt}\n\nCURRENT WORKSPACE FILES:\n${filesDump}\n\nOutput the full corrected content for every file that needs fixing or creation.`,
           maxTokens: 12288,
           reasoningEffort: this.state.settings.reasoningEffort,
           onStream: (upd) => {
@@ -2744,7 +2777,7 @@ class MobileLocalEngine {
         patched.files.forEach((f) => {
           const prev = merged.get(f.path)?.content ?? null;
           fixDiffs.push(computeDiff(f.path, prev, f.content, `${devAgent.name} (Auto-Fix)`));
-          merged.set(f.path, f);
+          merged.set(f.path, { ...f });
         });
         ws.files = Array.from(merged.values());
         ws.previewHtml = buildPreviewHtml(ws.files);
@@ -2754,9 +2787,8 @@ class MobileLocalEngine {
           (a) => a.projectId === proj.id && a.type === 'code-bundle'
         );
         if (latestCodeArt) {
-          latestCodeArt.files = ws.files;
+          latestCodeArt.files = ws.files.map((f) => ({ ...f }));
           latestCodeArt.previewHtml = ws.previewHtml ?? undefined;
-          latestCodeArt.version += 1;
         }
       } catch {
         this.clearLiveStream(proj.id);
@@ -2773,13 +2805,210 @@ class MobileLocalEngine {
     const existing = ws.files.find((f) => f.path === filePath);
     const oldText = existing ? existing.content : null;
     if (existing) {
-      existing.content = content;
+      ws.files = ws.files.map((f) => (f.path === filePath ? { ...f, content } : { ...f }));
     } else {
-      ws.files.push({ path: filePath, language: filePath.split('.').pop() || 'text', content });
+      ws.files = [
+        ...ws.files.map((f) => ({ ...f })),
+        { path: filePath, language: filePath.split('.').pop() || 'text', content },
+      ];
     }
     ws.previewHtml = buildPreviewHtml(ws.files);
     ws.diffs.unshift(computeDiff(filePath, oldText, content, 'You (CEO)'));
     this.pushActivity(null, 'You (CEO)', 'info', `Edited ${filePath} in Studio`);
+    this.persistAndEmit();
+    return this.getSnapshot();
+  }
+
+  updateProjectSettings(projectId: string, patch: ProjectSettingsUpdate): CompanyStateSnapshot {
+    const located = this.findBlueprintStateByProject(projectId);
+    const targetState = located?.bpState ?? this.state;
+    const proj = targetState.projects.find((p) => p.id === projectId);
+    if (!proj) throw new Error('Project not found');
+
+    if (typeof patch.title === 'string' && patch.title.trim()) {
+      proj.title = patch.title.trim();
+    }
+    if (typeof patch.goal === 'string' && patch.goal.trim()) {
+      proj.goal = patch.goal.trim();
+    }
+    if (patch.projectRules !== undefined) {
+      proj.projectRules = patch.projectRules.trim();
+    }
+    if (patch.github !== undefined) {
+      proj.github = patch.github
+        ? {
+            repo: patch.github.repo.trim(),
+            branch: (patch.github.branch || 'main').trim(),
+            targetPath: (patch.github.targetPath || '').trim().replace(/^\/+|\/+$/g, ''),
+            pushMode: patch.github.pushMode || 'commit',
+            livePagesUrl: patch.github.livePagesUrl,
+            lastSyncedSha: patch.github.lastSyncedSha,
+            lastCommitUrl: patch.github.lastCommitUrl,
+            lastPrUrl: patch.github.lastPrUrl,
+            lastSyncedAt: patch.github.lastSyncedAt,
+          }
+        : undefined;
+    }
+
+    this.pushActivityTo(
+      targetState,
+      null,
+      'You (CEO)',
+      'info',
+      `Updated project settings for "${proj.title}"`
+    );
+    this.persistAndEmit();
+    return this.getSnapshot();
+  }
+
+  importProjectFiles(input: {
+    title: string;
+    goal?: string;
+    projectRules?: string;
+    files: CodeFile[];
+    github?: ProjectGitHubBinding;
+  }): { projectId: string; state: CompanyStateSnapshot } {
+    if (!input.files || input.files.length === 0) {
+      throw new Error('No files provided to import.');
+    }
+    const projectId = uid('proj');
+    const cleanTitle = input.title.trim() || 'Imported Project';
+    const cleanGoal =
+      input.goal?.trim() ||
+      `Imported codebase (${input.files.length} files). Ready for Follow-Up iterations and QA.`;
+    const clonedFiles = input.files.map((f) => ({
+      path: f.path.replace(/^\/+/, ''),
+      language: f.language || f.path.split('.').pop() || 'text',
+      content: f.content,
+    }));
+    const previewHtml = buildPreviewHtml(clonedFiles);
+
+    const proj: ProjectRecord = {
+      id: projectId,
+      companyId: this.state.company.id,
+      title: cleanTitle,
+      goal: cleanGoal,
+      status: 'completed',
+      buildMode: 'fast',
+      projectRules: input.projectRules?.trim() || undefined,
+      github: input.github ? { ...input.github } : undefined,
+      totalTokens: 0,
+      totalCostUsd: 0,
+      createdAt: nowIso(),
+    };
+
+    const taskId = uid('task');
+    const devAgent =
+      this.state.agents.find((a) => /dev|engineer|full/i.test(a.role)) ?? this.state.agents[0];
+    const task: ProjectTask = {
+      id: taskId,
+      projectId,
+      stageIndex: 0,
+      title: 'Initial Codebase Import (v1)',
+      description: cleanGoal,
+      assigneeId: devAgent?.id ?? 'agent-0',
+      status: 'completed',
+      revisionCount: 0,
+      maxRevisions: 2,
+      artifactId: null,
+      stageKind: 'code',
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+    };
+
+    const artId = uid('art');
+    task.artifactId = artId;
+    const artifact: ProjectArtifact = {
+      id: artId,
+      projectId,
+      taskId,
+      authorAgentId: devAgent?.id ?? 'agent-0',
+      title: 'Imported Baseline (v1)',
+      type: 'code-bundle',
+      content: `## Imported Baseline (v1)\n\nImported **${clonedFiles.length}** files into Mobile Studio.\n\n**Files:** ${clonedFiles
+        .slice(0, 20)
+        .map((f) => `\`${f.path}\``)
+        .join(', ')}`,
+      files: clonedFiles.map((f) => ({ ...f })),
+      previewHtml: previewHtml ?? undefined,
+      version: 1,
+      createdAt: nowIso(),
+    };
+
+    this.state.projects.unshift(proj);
+    this.state.activeProjectId = projectId;
+    this.state.tasks.push(task);
+    this.state.artifacts.unshift(artifact);
+    this.state.workspaces[projectId] = {
+      projectId,
+      rootPath: `/mobile-studio/${projectId}`,
+      files: clonedFiles.map((f) => ({ ...f })),
+      previewHtml,
+      diffs: clonedFiles
+        .slice(0, 15)
+        .map((f) => computeDiff(f.path, null, f.content, 'Import')),
+      lastTestRun: null,
+    };
+
+    this.runLocalQaChecksOnState(this.state, projectId, 'Tess');
+    this.applyProjectAgentVisuals(this.state, projectId);
+    this.pushActivity(
+      null,
+      'Studio Import',
+      'info',
+      `Imported "${cleanTitle}" (${clonedFiles.length} files) — ready for Follow-Up!`
+    );
+    this.persistAndEmit();
+    return { projectId, state: this.getSnapshot() };
+  }
+
+  restoreArtifactVersion(projectId: string, artifactId: string): CompanyStateSnapshot {
+    const located = this.findBlueprintStateByProject(projectId);
+    const targetState = located?.bpState ?? this.state;
+    const proj = targetState.projects.find((p) => p.id === projectId);
+    const ws = targetState.workspaces[projectId];
+    const targetArt = targetState.artifacts.find(
+      (a) => a.id === artifactId && a.projectId === projectId && a.type === 'code-bundle'
+    );
+    if (!proj || !ws || !targetArt?.files?.length) {
+      throw new Error('Selected version snapshot has no restorable files.');
+    }
+
+    // Stop any in-flight background auto-fix/stage so it cannot overwrite the restored version
+    this.nextProjectRunToken(projectId);
+    this.clearLiveStream(projectId);
+    targetState.tasks.forEach((t) => {
+      if (t.projectId === projectId && t.status === 'in_progress') {
+        t.status = 'completed';
+        t.updatedAt = nowIso();
+        this.setAgentVisualForProject(targetState, projectId, t.assigneeId, {
+          status: 'idle',
+          carryingItem: null,
+          progress: 100,
+          speech: `Restored v${targetArt.version}!`,
+        });
+      }
+    });
+    proj.status = 'completed';
+
+    const prevMap = new Map(ws.files.map((f) => [f.path, f.content]));
+    const restoredFiles = targetArt.files.map((f) => ({ ...f }));
+    const rollbackDiffs = restoredFiles.map((f) =>
+      computeDiff(f.path, prevMap.get(f.path) ?? null, f.content, `Rollback → v${targetArt.version}`)
+    );
+
+    ws.files = restoredFiles;
+    ws.previewHtml = buildPreviewHtml(restoredFiles);
+    ws.diffs = [...rollbackDiffs, ...ws.diffs].slice(0, 40);
+    this.runLocalQaChecksOnState(targetState, projectId, 'Tess');
+
+    this.pushActivityTo(
+      targetState,
+      null,
+      'You (CEO)',
+      'info',
+      `[${proj.title}] Restored workspace to v${targetArt.version} (${targetArt.title})`
+    );
     this.persistAndEmit();
     return this.getSnapshot();
   }
@@ -2980,6 +3209,9 @@ class MobileLocalEngine {
       Object.entries(patch.secrets).forEach(([k, v]) => {
         if (v && v.trim()) bag[k] = v.trim();
       });
+      if (provider === 'github' && bag.token) {
+        saveGitHubToken(bag.token);
+      }
       this.secrets.integrationSecrets[provider] = bag;
       this.saveSecrets();
       const masked: Record<string, string> = {};
@@ -2991,6 +3223,31 @@ class MobileLocalEngine {
     }
     this.persistAndEmit();
     return this.getSnapshot();
+  }
+
+  private getEffectiveGitHubToken(): string {
+    return (
+      getSavedGitHubToken() ||
+      this.secrets.integrationSecrets.github?.token ||
+      ''
+    ).trim();
+  }
+
+  private resolveProjectGitHubBinding(proj: ProjectRecord): ProjectGitHubBinding {
+    if (proj.github?.repo?.trim()) {
+      return proj.github;
+    }
+    const ghCfg = this.state.integrations.find((i) => i.provider === 'github');
+    const fallbackRepo = (ghCfg?.fields?.repo || '').trim();
+    if (fallbackRepo) {
+      return {
+        repo: fallbackRepo,
+        branch: (ghCfg?.fields?.baseBranch || 'main').trim(),
+        targetPath: '',
+        pushMode: 'pr',
+      };
+    }
+    throw new Error('Open Project Settings (⚙ Set) to select or create a GitHub repository first.');
   }
 
   private async notifyChatWebhooks(title: string, description: string) {
@@ -3015,10 +3272,15 @@ class MobileLocalEngine {
     const cfg = this.state.integrations.find((i) => i.provider === provider);
     const bag = this.secrets.integrationSecrets[provider] || {};
     let status: IntegrationDeliveryLog['status'] = 'error';
-    let summary = `${provider.toUpperCase()} not configured — add credentials or connect a TAC Server URL first.`;
+    let summary = `${provider.toUpperCase()} not configured — add credentials first.`;
 
     try {
-      if (provider === 'discord' && bag.webhookUrl) {
+      if (provider === 'github') {
+        const token = this.getEffectiveGitHubToken();
+        const acct = await verifyGitHubToken(token);
+        status = 'ok';
+        summary = `Connected to GitHub as @${acct.login} (On-Device REST API ready)!`;
+      } else if (provider === 'discord' && bag.webhookUrl) {
         const res = await fetch(bag.webhookUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -3047,7 +3309,7 @@ class MobileLocalEngine {
         if (!res.ok) throw new Error(`Slack HTTP ${res.status}`);
         status = 'ok';
         summary = 'Posted live test message to Slack!';
-      } else if (provider === 'github' || provider === 'clickup' || provider === 'trello' || provider === 'linear') {
+      } else if (provider === 'clickup' || provider === 'trello' || provider === 'linear') {
         summary = `${provider.toUpperCase()} requires a connected TAC Server URL in Connect tab for live API sync.`;
       }
     } catch (err) {
@@ -3072,22 +3334,171 @@ class MobileLocalEngine {
     return { result: { status, summary }, state: this.getSnapshot() };
   }
 
-  async pushGitHubPR(projectId: string) {
-    const gh = this.state.integrations.find((i) => i.provider === 'github');
-    const summary =
-      gh?.configured && gh.fields.repo
-        ? `Connect a TAC Server URL in Connect tab to push ${projectId} and open a live Pull Request on ${gh.fields.repo}.`
-        : 'Configure GitHub repo + PAT and connect a TAC Server URL in Connect tab to open live Pull Requests.';
-    this.state.integrationLogs.unshift({
-      id: uid('ilog'),
-      provider: 'github',
-      event: 'github_pr',
-      status: 'error',
-      summary,
-      timestamp: nowIso(),
-    });
+  async pushGitHubPR(
+    projectId: string,
+    commitMessage?: string
+  ): Promise<{
+    result: { status: string; summary: string; externalUrl?: string };
+    state: CompanyStateSnapshot;
+  }> {
+    const located = this.findBlueprintStateByProject(projectId);
+    const targetState = located?.bpState ?? this.state;
+    const proj = targetState.projects.find((p) => p.id === projectId);
+    const ws = targetState.workspaces[projectId];
+    if (!proj || !ws?.files?.length) {
+      throw new Error('Project workspace has no files to push yet.');
+    }
+
+    const token = this.getEffectiveGitHubToken();
+    const binding = this.resolveProjectGitHubBinding(proj);
+
+    try {
+      const pushed = await pushFilesToGitHub({
+        binding,
+        projectTitle: proj.title,
+        projectGoal: proj.goal,
+        files: ws.files,
+        commitMessage,
+        overrideToken: token,
+      });
+
+      const externalUrl = pushed.prUrl || pushed.commitUrl;
+      proj.github = {
+        ...binding,
+        lastSyncedSha: pushed.sha,
+        lastCommitUrl: pushed.commitUrl,
+        lastPrUrl: pushed.prUrl || binding.lastPrUrl,
+        lastSyncedAt: nowIso(),
+      };
+
+      targetState.integrationLogs.unshift({
+        id: uid('ilog'),
+        provider: 'github',
+        event: pushed.mode === 'commit' ? 'github_commit' : 'github_pr',
+        status: 'ok',
+        summary: pushed.summary,
+        externalUrl,
+        timestamp: nowIso(),
+      });
+      this.pushActivityTo(targetState, null, 'GitHub Sync', 'info', `[${proj.title}] ${pushed.summary}`);
+      this.persistAndEmit();
+      return {
+        result: { status: 'ok', summary: pushed.summary, externalUrl },
+        state: this.getSnapshot(),
+      };
+    } catch (err) {
+      const summary = err instanceof Error ? err.message : 'GitHub push failed.';
+      targetState.integrationLogs.unshift({
+        id: uid('ilog'),
+        provider: 'github',
+        event: 'github_sync',
+        status: 'error',
+        summary,
+        timestamp: nowIso(),
+      });
+      this.persistAndEmit();
+      throw new Error(summary);
+    }
+  }
+
+  async publishGitHubPages(
+    projectId: string
+  ): Promise<{ liveUrl: string; summary: string; state: CompanyStateSnapshot }> {
+    const located = this.findBlueprintStateByProject(projectId);
+    const targetState = located?.bpState ?? this.state;
+    const proj = targetState.projects.find((p) => p.id === projectId);
+    const ws = targetState.workspaces[projectId];
+    if (!proj) throw new Error('Project not found.');
+
+    const token = this.getEffectiveGitHubToken();
+    const binding = this.resolveProjectGitHubBinding(proj);
+
+    // Ensure latest files are committed to branch first if never synced in direct-commit mode!
+    if (ws?.files?.length && !binding.lastSyncedSha) {
+      const pushed = await pushFilesToGitHub({
+        binding: { ...binding, pushMode: 'commit' },
+        projectTitle: proj.title,
+        projectGoal: proj.goal,
+        files: ws.files,
+        commitMessage: `feat(tac): publish ${proj.title} to GitHub Pages`,
+        overrideToken: token,
+      });
+      binding.lastSyncedSha = pushed.sha;
+      binding.lastCommitUrl = pushed.commitUrl;
+      binding.lastSyncedAt = nowIso();
+    }
+
+    const pages = await enableGitHubPages(binding, token);
+    proj.github = {
+      ...binding,
+      livePagesUrl: pages.liveUrl,
+    };
+    this.pushActivityTo(targetState, null, 'GitHub Pages', 'info', `[${proj.title}] ${pages.summary}`);
     this.persistAndEmit();
-    return { result: { status: 'error', summary }, state: this.getSnapshot() };
+    return {
+      liveUrl: pages.liveUrl,
+      summary: pages.summary,
+      state: this.getSnapshot(),
+    };
+  }
+
+  async pullProjectFromGitHub(
+    projectId: string
+  ): Promise<{ summary: string; state: CompanyStateSnapshot }> {
+    const located = this.findBlueprintStateByProject(projectId);
+    const targetState = located?.bpState ?? this.state;
+    const proj = targetState.projects.find((p) => p.id === projectId);
+    const ws = targetState.workspaces[projectId];
+    if (!proj || !ws) throw new Error('Project workspace not found.');
+
+    const token = this.getEffectiveGitHubToken();
+    const binding = this.resolveProjectGitHubBinding(proj);
+    const pulled = await pullGitHubRepoFiles(
+      binding.repo,
+      binding.branch,
+      binding.targetPath,
+      token
+    );
+
+    const prevMap = new Map(ws.files.map((f) => [f.path, f.content]));
+    const cloned = pulled.files.map((f) => ({ ...f }));
+    ws.files = cloned;
+    ws.previewHtml = buildPreviewHtml(cloned);
+    ws.diffs = [
+      ...cloned
+        .slice(0, 20)
+        .map((f) => computeDiff(f.path, prevMap.get(f.path) ?? null, f.content, 'GitHub Pull')),
+      ...ws.diffs,
+    ].slice(0, 40);
+
+    const codeVer =
+      targetState.artifacts.filter((a) => a.projectId === projectId && a.type === 'code-bundle')
+        .length + 1;
+    targetState.artifacts.unshift({
+      id: uid('art'),
+      projectId,
+      taskId: `pull-${Date.now()}`,
+      authorAgentId: targetState.agents[0]?.id ?? 'agent-0',
+      title: `Pulled ${pulled.repoFullName}@${pulled.branch}`,
+      type: 'code-bundle',
+      content: `## Pulled from GitHub\n\nSynced **${cloned.length}** files from \`${pulled.repoFullName}@${pulled.branch}\` (\`${pulled.headSha.slice(0, 7)}\`).`,
+      files: cloned.map((f) => ({ ...f })),
+      previewHtml: ws.previewHtml ?? undefined,
+      version: codeVer,
+      createdAt: nowIso(),
+    });
+
+    proj.github = {
+      ...binding,
+      branch: pulled.branch,
+      lastSyncedSha: pulled.headSha,
+      lastSyncedAt: nowIso(),
+    };
+    this.runLocalQaChecksOnState(targetState, projectId, 'Tess');
+    const summary = `Pulled ${cloned.length} files from ${pulled.repoFullName}@${pulled.branch}!`;
+    this.pushActivityTo(targetState, null, 'GitHub Sync', 'info', `[${proj.title}] ${summary}`);
+    this.persistAndEmit();
+    return { summary, state: this.getSnapshot() };
   }
 
   async syncPmTools(projectId: string) {

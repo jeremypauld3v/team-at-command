@@ -9,6 +9,7 @@ import type {
   BlueprintId,
   BossApproval,
   BuildMode,
+  CodeFile,
   CompanyStateSnapshot,
   ExecutionTargetUpdate,
   ImageAttachment,
@@ -16,7 +17,9 @@ import type {
   IntegrationUpdateInput,
   PlaybookRule,
   ProjectArtifact,
+  ProjectGitHubBinding,
   ProjectRecord,
+  ProjectSettingsUpdate,
   ProjectTask,
   ProjectWorkspaceState,
   ProviderKeyStatus,
@@ -618,6 +621,161 @@ export class CompanyEngine {
     return this.getSnapshot();
   }
 
+  updateProjectSettings(projectId: string, patch: ProjectSettingsUpdate): CompanyStateSnapshot {
+    const proj = this.state.projects.find((p) => p.id === projectId);
+    if (!proj) throw new Error('Project not found.');
+    if (typeof patch.title === 'string' && patch.title.trim()) proj.title = patch.title.trim();
+    if (typeof patch.goal === 'string' && patch.goal.trim()) proj.goal = patch.goal.trim();
+    if (patch.projectRules !== undefined) proj.projectRules = patch.projectRules.trim();
+    if (patch.github !== undefined) {
+      proj.github = patch.github
+        ? {
+            repo: patch.github.repo.trim(),
+            branch: (patch.github.branch || 'main').trim(),
+            targetPath: (patch.github.targetPath || '').trim().replace(/^\/+|\/+$/g, ''),
+            pushMode: patch.github.pushMode || 'commit',
+            livePagesUrl: patch.github.livePagesUrl,
+            lastSyncedSha: patch.github.lastSyncedSha,
+            lastCommitUrl: patch.github.lastCommitUrl,
+            lastPrUrl: patch.github.lastPrUrl,
+            lastSyncedAt: patch.github.lastSyncedAt,
+          }
+        : undefined;
+    }
+    this.pushActivity(null, 'Boss', 'info', `Updated project settings for "${proj.title}".`);
+    this.broadcast();
+    return this.getSnapshot();
+  }
+
+  async importProjectFiles(input: {
+    title: string;
+    goal?: string;
+    projectRules?: string;
+    files: CodeFile[];
+    github?: ProjectGitHubBinding;
+  }): Promise<{ projectId: string; state: CompanyStateSnapshot }> {
+    if (!input.files || input.files.length === 0) {
+      throw new Error('No files provided to import.');
+    }
+    const projectId = uid('proj');
+    const cleanTitle = input.title.trim() || 'Imported Project';
+    const cleanGoal =
+      input.goal?.trim() ||
+      `Imported codebase (${input.files.length} files). Ready for Follow-Up iterations and QA.`;
+
+    const proj: ProjectRecord = {
+      id: projectId,
+      companyId: this.state.company.id,
+      title: cleanTitle,
+      goal: cleanGoal,
+      status: 'completed',
+      buildMode: 'fast',
+      projectRules: input.projectRules?.trim() || undefined,
+      github: input.github ? { ...input.github } : undefined,
+      totalTokens: 0,
+      totalCostUsd: 0,
+      createdAt: new Date().toISOString(),
+    };
+
+    const writeRes = this.workspace.writeProjectFiles(projectId, input.files, 'Import');
+    const ws = this.ensureWorkspaceState(projectId);
+    ws.rootPath = writeRes.rootPath;
+    ws.files = writeRes.writtenFiles.map((f) => ({ ...f }));
+    ws.previewHtml = writeRes.previewHtml;
+    ws.diffs = writeRes.diffs.slice(0, 20);
+
+    const devAgent =
+      this.state.agents.find((a) => /dev|engineer|full/i.test(a.role)) ?? this.state.agents[0];
+    const taskId = uid('task');
+    const artId = uid('art');
+    const task: ProjectTask = {
+      id: taskId,
+      projectId,
+      stageIndex: 0,
+      title: 'Imported Baseline (v1)',
+      description: cleanGoal,
+      assigneeId: devAgent?.id ?? 'agent-0',
+      status: 'completed',
+      revisionCount: 0,
+      maxRevisions: 2,
+      artifactId: artId,
+      stageKind: 'code',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    this.state.projects.unshift(proj);
+    this.state.activeProjectId = projectId;
+    this.state.tasks.push(task);
+    this.state.artifacts.unshift({
+      id: artId,
+      projectId,
+      taskId,
+      authorAgentId: devAgent?.id ?? 'agent-0',
+      title: 'Imported Baseline (v1)',
+      type: 'code-bundle',
+      content: `## Imported Baseline (v1)\n\nImported **${writeRes.writtenFiles.length}** files into Studio.`,
+      files: writeRes.writtenFiles.map((f) => ({ ...f })),
+      previewHtml: writeRes.previewHtml ?? undefined,
+      version: 1,
+      createdAt: new Date().toISOString(),
+    });
+
+    try {
+      await this.runWorkspaceTests(projectId);
+    } catch {
+      // non-blocking
+    }
+
+    this.pushActivity(
+      null,
+      'Studio Import',
+      'info',
+      `Imported "${cleanTitle}" (${writeRes.writtenFiles.length} files).`
+    );
+    this.broadcast();
+    return { projectId, state: this.getSnapshot() };
+  }
+
+  async restoreArtifactVersion(
+    projectId: string,
+    artifactId: string
+  ): Promise<CompanyStateSnapshot> {
+    const proj = this.state.projects.find((p) => p.id === projectId);
+    const targetArt = this.state.artifacts.find(
+      (a) => a.id === artifactId && a.projectId === projectId && a.type === 'code-bundle'
+    );
+    if (!proj || !targetArt?.files?.length) {
+      throw new Error('Selected version snapshot has no restorable files.');
+    }
+
+    const writeRes = this.workspace.writeProjectFiles(
+      projectId,
+      targetArt.files.map((f) => ({ ...f })),
+      `Rollback → v${targetArt.version}`
+    );
+    const ws = this.ensureWorkspaceState(projectId);
+    ws.rootPath = writeRes.rootPath;
+    ws.files = writeRes.writtenFiles.map((f) => ({ ...f }));
+    ws.previewHtml = writeRes.previewHtml;
+    ws.diffs = [...writeRes.diffs, ...ws.diffs].slice(0, 30);
+
+    try {
+      await this.runWorkspaceTests(projectId);
+    } catch {
+      // non-blocking
+    }
+
+    this.pushActivity(
+      null,
+      'Boss',
+      'info',
+      `[${proj.title}] Restored workspace to v${targetArt.version} (${targetArt.title}).`
+    );
+    this.broadcast();
+    return this.getSnapshot();
+  }
+
   async followUpProject(
     projectId: string,
     instruction: string,
@@ -699,10 +857,13 @@ export class CompanyEngine {
         .map((a) => `### ${a.title}\n${a.content.slice(0, 1200)}`)
         .join('\n\n');
       const agentAi = this.resolveAgentAi(agent);
+      const projRulesTxt = project.projectRules?.trim()
+        ? `\n\nPROJECT-SPECIFIC TECH STACK & RULES:\n${project.projectRules.trim()}`
+        : '';
 
       const result = await this.runner.runTask({
         agent,
-        projectGoal: `${project.goal}\n\nBOSS FOLLOW-UP ITERATION REQUEST:\n${instruction}`,
+        projectGoal: `${project.goal}${projRulesTxt}\n\nBOSS FOLLOW-UP ITERATION REQUEST:\n${instruction}`,
         task,
         priorContext: priorArtifacts,
         playbook: this.state.playbook,
@@ -731,16 +892,19 @@ export class CompanyEngine {
       if (result.files?.length) {
         const writeRes = this.workspace.writeProjectFiles(project.id, result.files, agent.name);
         ws.rootPath = writeRes.rootPath;
-        ws.files = writeRes.writtenFiles;
+        ws.files = writeRes.writtenFiles.map((f) => ({ ...f }));
         ws.previewHtml = writeRes.previewHtml;
         if (writeRes.diffs.length) {
           ws.diffs = [...writeRes.diffs, ...ws.diffs].slice(0, 30);
         }
-        finalFiles = writeRes.writtenFiles;
+        finalFiles = writeRes.writtenFiles.map((f) => ({ ...f }));
         finalPreviewHtml = writeRes.previewHtml ?? undefined;
       }
 
       const artId = uid('art');
+      const codeBundleCount = this.state.artifacts.filter(
+        (a) => a.projectId === project.id && a.type === 'code-bundle'
+      ).length;
       this.state.artifacts.unshift({
         id: artId,
         projectId: project.id,
@@ -749,9 +913,9 @@ export class CompanyEngine {
         title: task.title,
         type: 'code-bundle',
         content: result.content,
-        files: finalFiles,
+        files: finalFiles ? finalFiles.map((f) => ({ ...f })) : undefined,
         previewHtml: finalPreviewHtml,
-        version: this.state.artifacts.filter((a) => a.projectId === project.id).length + 1,
+        version: codeBundleCount + 1,
         createdAt: new Date().toISOString(),
       });
       task.artifactId = artId;
@@ -817,15 +981,6 @@ export class CompanyEngine {
     if (res.diff) {
       ws.diffs.unshift(res.diff);
       ws.diffs = ws.diffs.slice(0, 30);
-    }
-
-    // Sync latest code-bundle artifact so Vault & Preview stay unified
-    const codeArtifact = this.state.artifacts.find(
-      (a) => a.projectId === projectId && a.type === 'code-bundle'
-    );
-    if (codeArtifact) {
-      codeArtifact.files = res.files;
-      codeArtifact.previewHtml = res.previewHtml ?? undefined;
     }
 
     this.pushTerminalLogs([

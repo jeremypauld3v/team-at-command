@@ -7,7 +7,7 @@
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
     "build": "tsc --noEmit",
-    "test": "tsx --test src/orchestrator/guardrails.test.ts src/orchestrator/aiProviders.test.ts src/workspace/workspace.test.ts src/integrations/integrations.test.ts"
+    "test": "tsx --test src/orchestrator/guardrails.test.ts src/orchestrator/aiProviders.test.ts src/orchestrator/v120.test.ts src/workspace/workspace.test.ts src/integrations/integrations.test.ts"
   },
   "dependencies": {
     "@google/genai": "^1.0.0",

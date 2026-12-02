@@ -3627,3 +3627,330 @@ button.roster-chip.selected {
   gap: 3px;
 }
 
+/* ==================== v1.2.0: BLEED-TO-TOP FULLSCREEN OFFICE HUD, TRANSITION, WEATHER & GITHUB ==================== */
+.work-panel {
+  padding-top: env(safe-area-inset-top);
+}
+
+.office-canvas {
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), filter 260ms ease;
+}
+
+.office-canvas-shell.is-transitioning .office-canvas {
+  transform: scale(1.048);
+  filter: blur(2.5px) brightness(0.8);
+}
+
+.office-hud-left {
+  position: absolute;
+  top: max(10px, env(safe-area-inset-top));
+  left: 10px;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.office-hud-right {
+  position: absolute;
+  top: max(10px, env(safe-area-inset-top));
+  right: 10px;
+  z-index: 11;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.office-dropdown-wrap {
+  position: relative;
+}
+
+.office-dropdown-trigger,
+.office-hud-pill,
+.canvas-weather-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 99px;
+  background: rgba(24, 18, 14, 0.84);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 240, 220, 0.16);
+  color: #f7f1e7;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32);
+  white-space: nowrap;
+  transition: background 140ms ease, border-color 140ms ease, transform 100ms ease;
+}
+
+.office-dropdown-trigger:hover,
+.office-hud-pill:hover,
+.canvas-weather-pill:hover {
+  background: rgba(38, 29, 23, 0.92);
+  border-color: rgba(94, 234, 212, 0.42);
+}
+
+.canvas-weather-pill {
+  font-family: var(--font-mono);
+  font-size: 0.69rem;
+  font-weight: 600;
+  color: #efe3d2;
+}
+
+.weather-sep {
+  opacity: 0.48;
+}
+
+.office-dropdown-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 228px;
+  padding: 5px;
+  border-radius: 12px;
+  background: rgba(26, 20, 16, 0.96);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 240, 220, 0.18);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  animation: hudMenuIn 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes hudMenuIn {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.office-dropdown-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 9px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ink-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+
+.office-dropdown-item:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.office-dropdown-item.active {
+  background: rgba(29, 122, 130, 0.25);
+}
+
+.office-opt-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #f6c97a;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.office-opt-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.office-opt-copy strong {
+  font-size: 0.78rem;
+}
+
+.office-opt-copy small {
+  font-size: 0.67rem;
+  color: var(--ink-muted);
+}
+
+.office-transition-veil {
+  position: absolute;
+  inset: 0;
+  z-index: 16;
+  pointer-events: none;
+  display: grid;
+  place-items: center;
+  background: radial-gradient(
+    circle at center,
+    rgba(36, 26, 19, 0.76) 0%,
+    rgba(16, 12, 9, 0.92) 100%
+  );
+  animation: officeVeilPulse 520ms ease forwards;
+}
+
+@keyframes officeVeilPulse {
+  0% {
+    opacity: 0;
+  }
+  38% {
+    opacity: 1;
+  }
+  72% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.office-transition-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 16px;
+  border-radius: 99px;
+  background: rgba(32, 24, 19, 0.95);
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  color: #fef3c7;
+  font-size: 0.82rem;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+
+.office-transition-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #fbbf24;
+  box-shadow: 0 0 10px #fbbf24;
+}
+
+@media (max-width: 430px) {
+  .office-hud-pill span {
+    display: none;
+  }
+
+  .office-hud-pill {
+    padding: 6px 8px;
+  }
+
+  .canvas-weather-pill {
+    font-size: 0.64rem;
+    padding: 5px 8px;
+  }
+}
+
+/* PROJECT SETTINGS, IMPORT & VERSION ROLLBACK DRAWER */
+.status-pill.st-warn {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
+  border: 1px solid rgba(245, 158, 11, 0.36);
+}
+
+.proj-gh-section {
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-warm);
+  background: #211a15;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.proj-gh-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.82rem;
+  color: #f6c97a;
+}
+
+.create-repo-box {
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-warm);
+  background: #1a1410;
+  margin-bottom: 6px;
+}
+
+.proj-import-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.version-history-drawer {
+  margin-bottom: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-warm);
+  background: #1e1713;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.version-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #f6c97a;
+}
+
+.version-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 170px;
+  overflow-y: auto;
+}
+
+.version-history-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-warm);
+}
+
+.version-history-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.version-history-info strong {
+  font-size: 0.75rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.version-history-info small {
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  color: var(--ink-muted);
+}
+
+

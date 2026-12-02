@@ -1,7 +1,6 @@
 import React, { Suspense, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Briefcase,
   Building2,
   ChevronDown,
   Code2,
@@ -9,8 +8,6 @@ import {
   ImagePlus,
   Inbox,
   Kanban,
-  KeyRound,
-  Megaphone,
   Mic,
   MicOff,
   Plug,
@@ -18,7 +15,6 @@ import {
   Rocket,
   RotateCcw,
   Sparkles,
-  Users,
   X,
   Zap,
 } from 'lucide-react';
@@ -29,7 +25,6 @@ import type {
   ImageAttachment,
   LiveStreamStatus,
 } from '../../shared/types';
-import { AI_PROVIDERS } from '../../shared/aiProviders';
 import {
   detectRuntimeMode,
   getSavedServerUrl,
@@ -59,11 +54,16 @@ const LazySettingsModal = React.lazy(() =>
 const LazyStandupModal = React.lazy(() =>
   import('./components/Modals').then((m) => ({ default: m.StandupModal }))
 );
+const LazyProjectSettingsModal = React.lazy(() =>
+  import('./components/ProjectSettingsModal').then((m) => ({
+    default: m.ProjectSettingsModal,
+  }))
+);
 
 export function App() {
   const [state, setState] = useState<CompanyStateSnapshot | null>(null);
   const [liveStreams, setLiveStreams] = useState<Record<string, LiveStreamStatus>>({});
-  const [connected, setConnected] = useState(false);
+  const [, setConnected] = useState(false);
   const [runtimeMode, setRuntimeMode] = useState<RuntimeConnectionMode>('standalone');
   const [serverUrl, setServerUrl] = useState<string>(() => getSavedServerUrl());
   const [connTick, setConnTick] = useState(0);
@@ -74,6 +74,7 @@ export function App() {
   const [launching, setLaunching] = useState(false);
   const [listening, setListening] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [officeTransition, setOfficeTransition] = useState<string | null>(null);
 
   const [panelTab, setPanelTab] = useState<PanelTab>('inbox');
   const [mobileView, setMobileView] = useState<'office' | PanelTab>('office');
@@ -84,6 +85,7 @@ export function App() {
   const [showHire, setShowHire] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showProjects, setShowProjects] = useState(false);
+  const [projectSettingsId, setProjectSettingsId] = useState<string | null>(null);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [storageStats, setStorageStats] = useState<{
     blueprintCount: number;
@@ -112,6 +114,10 @@ export function App() {
   backStackRef.current = () => {
     if (fullscreenPreview) {
       setFullscreenPreview(false);
+      return true;
+    }
+    if (projectSettingsId) {
+      setProjectSettingsId(null);
       return true;
     }
     if (showSettings) {
@@ -359,16 +365,13 @@ export function App() {
     state.projects.find((p) => p.id === state.activeProjectId) ?? state.projects[0] ?? null;
   const pendingApprovals = state.approvals.filter((a) => a.status === 'pending').length;
   const selectedAgent = state.agents.find((a) => a.id === selectedAgentId) ?? null;
-  const activeAiSpec = AI_PROVIDERS[state.settings.aiProvider || 'gemini'];
   const activeStream = activeProject ? liveStreams[activeProject.id] ?? null : null;
+  const settingsTargetProject = projectSettingsId
+    ? state.projects.find((p) => p.id === projectSettingsId) ?? null
+    : null;
 
   const completedTasks = state.tasks.filter((t) => t.status === 'completed').length;
   const shippedProjects = state.projects.filter((p) => p.status === 'completed').length;
-
-  const spentUsd = activeProject?.totalCostUsd ?? 0;
-  const isUnlimited = state.settings.budgetCapUsd <= 0;
-  const budgetCap = isUnlimited ? 0 : Math.max(0.01, state.settings.budgetCapUsd);
-  const budgetPct = isUnlimited ? 12 : Math.min(100, Math.round((spentUsd / budgetCap) * 100));
 
   const effectiveMode: 'followup' | 'new' = activeProject ? commandMode : 'new';
 
@@ -538,121 +541,30 @@ export function App() {
   };
 
   const handleSwitchBlueprint = async (bp: BlueprintId) => {
+    const labelMap: Record<BlueprintId, string> = {
+      'software-dev': 'Entering Dev Studio...',
+      'marketing-agency': 'Entering Creative Agency...',
+      custom: 'Entering Custom Studio...',
+    };
+    setOfficeTransition(labelMap[bp]);
     try {
+      await new Promise((r) => window.setTimeout(r, 200));
       const snap = await tacApi.switchBlueprint(bp);
       setState(snap);
       setSelectedAgentId(null);
       notify(`Switched to ${snap.company.name} (${snap.projects.length} saved projects)`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Switch failed');
+    } finally {
+      window.setTimeout(() => setOfficeTransition(null), 320);
     }
   };
 
   return (
     <div className={`tac-shell ${keyboardOpen ? 'keyboard-open' : ''}`}>
-      {/* CLEAN STUDIO HEADER (No Corporate Bloat, No RPG Gimmicks) */}
-      <header className="tac-header">
-        <div className="brand-group">
-          <div className="blueprint-switcher" role="group" aria-label="Company Blueprint">
-            <button
-              type="button"
-              className={`bp-btn ${state.company.blueprintId === 'software-dev' ? 'active' : ''}`}
-              onClick={() => handleSwitchBlueprint('software-dev')}
-            >
-              <Code2 size={14} />
-              <span className="bp-label-full">Dev Studio</span>
-              <span className="bp-label-short">Dev</span>
-            </button>
-            <button
-              type="button"
-              className={`bp-btn ${state.company.blueprintId === 'marketing-agency' ? 'active' : ''}`}
-              onClick={() => handleSwitchBlueprint('marketing-agency')}
-            >
-              <Megaphone size={14} /> <span>Agency</span>
-            </button>
-            <button
-              type="button"
-              className={`bp-btn ${state.company.blueprintId === 'custom' ? 'active' : ''}`}
-              onClick={() => handleSwitchBlueprint('custom')}
-            >
-              <Briefcase size={14} /> <span>Custom</span>
-            </button>
-          </div>
-
-          <span
-            className={`studio-status-pill ${connected ? 'is-live' : 'is-off'}`}
-            title={
-              runtimeMode === 'standalone'
-                ? 'Running On-Device Mobile Mode (configure optional remote server in Connect)'
-                : `Connection: ${connected ? 'Live' : 'Reconnecting'} · Runner: ${state.executionTarget.mode.toUpperCase()}`
-            }
-          >
-            <span className="status-dot" />
-            <span>
-              {runtimeMode === 'standalone'
-                ? 'ON-DEVICE'
-                : connected
-                  ? state.executionTarget.mode.toUpperCase()
-                  : 'RECONNECTING'}
-            </span>
-          </span>
-
-          {state.projects.length > 0 && (
-            <button
-              type="button"
-              className="hdr-btn project-picker"
-              onClick={() => setShowProjects(true)}
-              title="Switch or manage saved projects"
-            >
-              <FolderKanban size={14} />
-              <span>Projects ({state.projects.length})</span>
-            </button>
-          )}
-        </div>
-
-        <div className="header-actions">
-          <button
-            type="button"
-            className="budget-meter"
-            title="Live AI Provider, API Keys & Budget Cap"
-            onClick={() => setShowSettings(true)}
-          >
-            <div className="budget-top">
-              <span className={`mode-dot ${state.settings.hasApiKey ? 'mode-live' : 'mode-warn'}`}>
-                {activeAiSpec.shortLabel}
-              </span>
-              <strong>
-                ${spentUsd.toFixed(4)} / {isUnlimited ? '∞' : `$${budgetCap.toFixed(2)}`}
-              </strong>
-            </div>
-            <div className="budget-bar">
-              <div className="budget-fill" style={{ width: `${Math.max(4, budgetPct)}%` }} />
-            </div>
-          </button>
-
-          <button
-            type="button"
-            className="hdr-btn"
-            onClick={() => setShowStandup(true)}
-            title="Call Conference Room Standup"
-          >
-            <Users size={15} /> <span>Standup</span>
-          </button>
-          <button
-            type="button"
-            className="hdr-btn hdr-btn-gold"
-            onClick={() => setShowSettings(true)}
-            aria-label="AI Provider & API Keys"
-            title="Choose AI Provider, Models & API Keys"
-          >
-            <KeyRound size={15} /> <span>AI & Keys</span>
-          </button>
-        </div>
-      </header>
-
-      {/* MAIN DUAL-MODE WORKSPACE */}
+      {/* BLEED-TO-TOP FULLSCREEN DUAL-MODE WORKSPACE (No Solid Top Navbar) */}
       <main className="tac-main">
-        {/* LEFT PANE: 2.5D ISOMETRIC OFFICE + SMART FOLLOW-UP / MULTI-PROJECT COMMAND BAR */}
+        {/* LEFT PANE: FULLSCREEN 2.5D PIXEL-ART OFFICE + COMMAND BAR */}
         <section
           className={`office-column ${mobileView === 'office' ? 'mobile-active' : 'mobile-hidden'}`}
           aria-label="Animated 2.5D Isometric Virtual Office"
@@ -660,6 +572,9 @@ export function App() {
           <div className="office-stage">
             <OfficeCanvas
               companyName={state.company.name}
+              blueprintId={state.company.blueprintId}
+              onSwitchBlueprint={(bp) => void handleSwitchBlueprint(bp)}
+              transitionLabel={officeTransition}
               agents={state.agents}
               pendingApprovals={pendingApprovals}
               completedStages={completedTasks}
@@ -689,7 +604,7 @@ export function App() {
               ))}
             </div>
             <div className="office-hint-bar">
-              Tap teammate to chat · Pinch to zoom · Drag to pan · Double-tap to reset
+              Tap teammate to chat · Pinch to zoom · Drag to pan · Tap weather pill to cycle
             </div>
           </div>
 
@@ -725,8 +640,9 @@ export function App() {
                 <button
                   type="button"
                   className="active-proj-pill"
+                  data-testid="open-projects-pill"
                   onClick={() => setShowProjects(true)}
-                  title="Switch or manage projects"
+                  title="Switch, import, or manage projects"
                 >
                   <span className={`proj-status-dot ${activeProjectDotClass}`} />
                   <span className="active-proj-name">{activeProject.title}</span>
@@ -734,9 +650,17 @@ export function App() {
                   <ChevronDown size={13} style={{ flexShrink: 0, opacity: 0.75 }} />
                 </button>
               ) : (
-                <span className="eyebrow" style={{ fontSize: '0.67rem' }}>
-                  NEW PROJECT PIPELINE
-                </span>
+                <button
+                  type="button"
+                  className="active-proj-pill"
+                  data-testid="open-projects-pill"
+                  onClick={() => setShowProjects(true)}
+                  title="Import existing .ZIP / GitHub repo or manage projects"
+                >
+                  <FolderKanban size={13} />
+                  <span className="active-proj-name">Projects / Import</span>
+                  <ChevronDown size={13} style={{ flexShrink: 0, opacity: 0.75 }} />
+                </button>
               )}
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -901,6 +825,17 @@ export function App() {
             onChangeFullscreenPreview={setFullscreenPreview}
             onSelectProject={handleSelectProject}
             onOpenProjects={() => setShowProjects(true)}
+            onOpenProjectSettings={(projectId) => setProjectSettingsId(projectId)}
+            onRestoreVersion={async (projectId, artifactId) => {
+              const snap = await tacApi.restoreArtifactVersion(projectId, artifactId);
+              setState(snap);
+              notify('Restored workspace & Live Preview to selected version snapshot!');
+            }}
+            onPublishPages={async (projectId) => {
+              const res = await tacApi.publishGitHubPages(projectId);
+              setState(res.state);
+              notify(res.summary);
+            }}
             onRetryProject={handleRetryProject}
             onCancelProject={handleCancelProject}
             onAutoFixPreviewErrors={async (projectId, errors) => {
@@ -929,9 +864,13 @@ export function App() {
               notify(passed ? 'QA Suite Passed!' : 'QA found failures — check Studio → QA!');
             }}
             onPushGitHubPR={async (projectId) => {
-              const res = await tacApi.pushGitHubPR(projectId);
-              setState(res.state);
-              notify(res.result.summary);
+              try {
+                const res = await tacApi.pushGitHubPR(projectId);
+                setState(res.state);
+                notify(res.result.summary);
+              } catch (err) {
+                notify(err instanceof Error ? err.message : 'GitHub sync failed');
+              }
             }}
             onSyncPmTools={async (projectId) => {
               const res = await tacApi.syncPmTools(projectId);
@@ -1083,6 +1022,15 @@ export function App() {
             activeProjectId={activeProject?.id ?? null}
             onSelect={handleSelectProject}
             onDelete={handleDeleteProject}
+            onImportFiles={async (input) => {
+              const res = await tacApi.importProjectFiles(input);
+              setState(res.state);
+              setCommandMode('followup');
+              setPanelTab('studio');
+              setMobileView('studio');
+              notify(`Imported "${input.title}" (${input.files.length} files) into Studio!`);
+            }}
+            onOpenProjectSettings={(projectId) => setProjectSettingsId(projectId)}
             onStartNew={() => {
               setCommandMode('new');
               setMobileView('office');
@@ -1091,6 +1039,28 @@ export function App() {
               }, 80);
             }}
             onClose={() => setShowProjects(false)}
+          />
+        )}
+
+        {settingsTargetProject && (
+          <LazyProjectSettingsModal
+            project={settingsTargetProject}
+            onSave={async (projectId, patch) => {
+              const snap = await tacApi.updateProjectSettings(projectId, patch);
+              setState(snap);
+              notify('Project settings & GitHub binding saved!');
+            }}
+            onPullFromGitHub={async (projectId) => {
+              const res = await tacApi.pullProjectFromGitHub(projectId);
+              setState(res.state);
+              notify(res.summary);
+            }}
+            onPublishPages={async (projectId) => {
+              const res = await tacApi.publishGitHubPages(projectId);
+              setState(res.state);
+              notify(res.summary);
+            }}
+            onClose={() => setProjectSettingsId(null)}
           />
         )}
 

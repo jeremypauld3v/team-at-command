@@ -10,8 +10,11 @@ import { CompanyEngine } from './orchestrator/CompanyEngine.js';
 import type {
   BlueprintId,
   BuildMode,
+  CodeFile,
   ImageAttachment,
   IntegrationProvider,
+  ProjectGitHubBinding,
+  ProjectSettingsUpdate,
 } from '../../shared/types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -176,6 +179,44 @@ app.delete('/api/projects/:id', (req, res) => {
     res.json(engine.deleteProject(req.params.id));
   } catch (err) {
     res.status(404).json({ error: err instanceof Error ? err.message : 'Delete failed' });
+  }
+});
+
+// Update Per-Project Settings (Title, Goal, Rules, GitHub Binding)
+app.put('/api/projects/:id/settings', (req, res) => {
+  try {
+    const patch = req.body as ProjectSettingsUpdate;
+    res.json(engine.updateProjectSettings(req.params.id, patch));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Settings update failed' });
+  }
+});
+
+// Import Existing Codebase (.ZIP / Files / GitHub Repo)
+app.post('/api/projects/import', async (req, res) => {
+  try {
+    const body = req.body as {
+      title: string;
+      goal?: string;
+      projectRules?: string;
+      files: CodeFile[];
+      github?: ProjectGitHubBinding;
+    };
+    const out = await engine.importProjectFiles(body);
+    res.json(out);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Import failed' });
+  }
+});
+
+// Restore Workspace to Previous Code-Bundle Version Snapshot
+app.post('/api/projects/:id/restore-version', async (req, res) => {
+  try {
+    const { artifactId } = req.body as { artifactId: string };
+    const snap = await engine.restoreArtifactVersion(req.params.id, artifactId || '');
+    res.json(snap);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Version restore failed' });
   }
 });
 

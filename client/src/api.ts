@@ -3,13 +3,22 @@ import type {
   AiProviderId,
   BlueprintId,
   BuildMode,
+  CodeFile,
   CompanyStateSnapshot,
   ExecutionTargetUpdate,
   ImageAttachment,
   IntegrationProvider,
   IntegrationUpdateInput,
   LiveStreamStatus,
+  ProjectGitHubBinding,
+  ProjectSettingsUpdate,
 } from '../../shared/types';
+import {
+  enableGitHubPages,
+  getSavedGitHubToken,
+  pullGitHubRepoFiles,
+  pushFilesToGitHub,
+} from './githubClient';
 import { mobileEngine } from './mobileEngine';
 
 const SERVER_URL_KEY = 'tac_remote_server_url_v1';
@@ -269,15 +278,158 @@ export const tacApi = {
     });
   },
 
-  pushGitHubPR: async (projectId: string) => {
+  updateProjectSettings: async (projectId: string, patch: ProjectSettingsUpdate) => {
     await ensureReady();
-    if (activeMode === 'standalone') return mobileEngine.pushGitHubPR(projectId);
+    if (activeMode === 'standalone') return mobileEngine.updateProjectSettings(projectId, patch);
+    return serverRequest<CompanyStateSnapshot>(`/api/projects/${projectId}/settings`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    });
+  },
+
+  importProjectFiles: async (input: {
+    title: string;
+    goal?: string;
+    projectRules?: string;
+    files: CodeFile[];
+    github?: ProjectGitHubBinding;
+  }) => {
+    await ensureReady();
+    if (activeMode === 'standalone') return mobileEngine.importProjectFiles(input);
+    return serverRequest<{ projectId: string; state: CompanyStateSnapshot }>(
+      '/api/projects/import',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }
+    );
+  },
+
+  restoreArtifactVersion: async (projectId: string, artifactId: string) => {
+    await ensureReady();
+    if (activeMode === 'standalone') {
+      return mobileEngine.restoreArtifactVersion(projectId, artifactId);
+    }
+    return serverRequest<CompanyStateSnapshot>(`/api/projects/${projectId}/restore-version`, {
+      method: 'POST',
+      body: JSON.stringify({ artifactId }),
+    });
+  },
+
+  pushGitHubPR: async (projectId: string, commitMessage?: string) => {
+    await ensureReady();
+    if (activeMode === 'standalone') return mobileEngine.pushGitHubPR(projectId, commitMessage);
+
+    // If an on-device GitHub PAT is saved, support per-project Direct Commit & PR in server mode too!
+    const localPat = getSavedGitHubToken();
+    if (localPat) {
+      const snap = await serverRequest<CompanyStateSnapshot>('/api/state');
+      const proj = snap.projects.find((p) => p.id === projectId);
+      const ws = snap.workspaces?.[projectId];
+      if (proj?.github?.repo && ws?.files?.length) {
+        const pushed = await pushFilesToGitHub({
+          binding: proj.github,
+          projectTitle: proj.title,
+          projectGoal: proj.goal,
+          files: ws.files,
+          commitMessage,
+          overrideToken: localPat,
+        });
+        const updated = await serverRequest<CompanyStateSnapshot>(
+          `/api/projects/${projectId}/settings`,
+          {
+            method: 'PUT',
+            body: JSON.stringify({
+              github: {
+                ...proj.github,
+                lastSyncedSha: pushed.sha,
+                lastCommitUrl: pushed.commitUrl,
+                lastPrUrl: pushed.prUrl || proj.github.lastPrUrl,
+                lastSyncedAt: new Date().toISOString(),
+              },
+            }),
+          }
+        );
+        return {
+          result: {
+            status: 'ok',
+            summary: pushed.summary,
+            externalUrl: pushed.prUrl || pushed.commitUrl,
+          },
+          state: updated,
+        };
+      }
+    }
+
     return serverRequest<{
       result: { status: string; summary: string; externalUrl?: string };
       state: CompanyStateSnapshot;
     }>(`/api/projects/${projectId}/github-pr`, {
       method: 'POST',
     });
+  },
+
+  publishGitHubPages: async (projectId: string) => {
+    await ensureReady();
+    if (activeMode === 'standalone') return mobileEngine.publishGitHubPages(projectId);
+
+    const localPat = getSavedGitHubToken();
+    const snap = await serverRequest<CompanyStateSnapshot>('/api/state');
+    const proj = snap.projects.find((p) => p.id === projectId);
+    const ws = snap.workspaces?.[projectId];
+    if (!proj?.github?.repo) {
+      throw new Error('Open Project Settings (⚙ Set) to bind a GitHub repository first.');
+    }
+    if (ws?.files?.length && !proj.github.lastSyncedSha) {
+      await pushFilesToGitHub({
+        binding: { ...proj.github, pushMode: 'commit' },
+        projectTitle: proj.title,
+        projectGoal: proj.goal,
+        files: ws.files,
+        commitMessage: `feat(tac): publish ${proj.title} to GitHub Pages`,
+        overrideToken: localPat,
+      });
+    }
+    const pages = await enableGitHubPages(proj.github, localPat);
+    const updated = await serverRequest<CompanyStateSnapshot>(
+      `/api/projects/${projectId}/settings`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          github: { ...proj.github, livePagesUrl: pages.liveUrl },
+        }),
+      }
+    );
+    return { liveUrl: pages.liveUrl, summary: pages.summary, state: updated };
+  },
+
+  pullProjectFromGitHub: async (projectId: string) => {
+    await ensureReady();
+    if (activeMode === 'standalone') return mobileEngine.pullProjectFromGitHub(projectId);
+
+    const localPat = getSavedGitHubToken();
+    const snap = await serverRequest<CompanyStateSnapshot>('/api/state');
+    const proj = snap.projects.find((p) => p.id === projectId);
+    if (!proj?.github?.repo) {
+      throw new Error('Open Project Settings (⚙ Set) to bind a GitHub repository first.');
+    }
+    const pulled = await pullGitHubRepoFiles(
+      proj.github.repo,
+      proj.github.branch,
+      proj.github.targetPath,
+      localPat
+    );
+    let latestSnap = snap;
+    for (const f of pulled.files) {
+      latestSnap = await serverRequest<CompanyStateSnapshot>(`/api/projects/${projectId}/files`, {
+        method: 'PUT',
+        body: JSON.stringify({ path: f.path, content: f.content }),
+      });
+    }
+    return {
+      summary: `Pulled ${pulled.files.length} files from ${pulled.repoFullName}@${pulled.branch}!`,
+      state: latestSnap,
+    };
   },
 
   syncPmTools: async (projectId: string) => {
