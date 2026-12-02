@@ -357,6 +357,35 @@ app.post('/api/standup/end', (_req, res) => {
   res.json(engine.endStandup());
 });
 
+// Stateless GitHub OAuth Device Flow pass-through for web browser CORS compatibility
+app.post('/api/github/device/code', async (req, res) => {
+  try {
+    const r = await fetch('https://github.com/login/device/code', {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(req.body ?? {}),
+    });
+    const data = await r.json().catch(() => ({}));
+    res.status(r.status).json(data);
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Device flow request failed' });
+  }
+});
+
+app.post('/api/github/device/token', async (req, res) => {
+  try {
+    const r = await fetch('https://github.com/login/oauth/access_token', {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(req.body ?? {}),
+    });
+    const data = await r.json().catch(() => ({}));
+    res.status(r.status).json(data);
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Device token poll failed' });
+  }
+});
+
 // Serve built client static files when available (single-port preview!)
 const clientDistDir = path.resolve(__dirname, '../../client/dist');
 if (fs.existsSync(clientDistDir)) {

@@ -63,6 +63,153 @@ export function saveGitHubToken(token: string): void {
   }
 }
 
+export const GITHUB_QUICK_AUTH_URL =
+  'https://github.com/settings/tokens/new?description=TeamAtCommand%20Mobile&scopes=repo,workflow';
+
+export const GITHUB_NEW_OAUTH_APP_URL = 'https://github.com/settings/applications/new';
+
+const GH_CLIENT_ID_KEY = 'tac_github_oauth_client_id_v1';
+
+export function looksLikeGitHubToken(text: string): boolean {
+  const clean = text.trim();
+  return /^(ghp_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9_]{20,}|ghu_[A-Za-z0-9_]{20,})$/.test(
+    clean
+  );
+}
+
+export function getSavedGitHubClientId(): string {
+  try {
+    return (localStorage.getItem(GH_CLIENT_ID_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function saveGitHubClientId(clientId: string): void {
+  try {
+    const clean = clientId.trim();
+    if (!clean) {
+      localStorage.removeItem(GH_CLIENT_ID_KEY);
+    } else {
+      localStorage.setItem(GH_CLIENT_ID_KEY, clean);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export interface GitHubDeviceFlowChallenge {
+  deviceCode: string;
+  userCode: string;
+  verificationUri: string;
+  expiresIn: number;
+  interval: number;
+}
+
+async function postGitHubOAuthJson<T = Record<string, unknown>>(
+  url: string,
+  proxyPath: string,
+  payload: Record<string, string>
+): Promise<T> {
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    const text = await res.text();
+    return (text ? JSON.parse(text) : {}) as T;
+  } catch {
+    // Fallback for standard web browsers where github.com/login/device lacks CORS headers
+    const proxyRes = await fetch(proxyPath, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).catch(() => null);
+    if (proxyRes && proxyRes.ok) {
+      return (await proxyRes.json()) as T;
+    }
+    throw new Error(
+      'Browser blocked direct OAuth request (CORS). On web PWA, tap "Sign in on GitHub ↗" + "Paste & Sign In" above (Device Code works natively inside the Android APK!).'
+    );
+  }
+}
+
+export async function startGitHubDeviceFlow(
+  clientId: string
+): Promise<GitHubDeviceFlowChallenge> {
+  const cleanId = clientId.trim();
+  if (!cleanId) {
+    throw new Error('Enter your GitHub OAuth App Client ID (e.g. Ov23li...) first.');
+  }
+  saveGitHubClientId(cleanId);
+
+  const data = await postGitHubOAuthJson<{
+    device_code?: string;
+    user_code?: string;
+    verification_uri?: string;
+    expires_in?: number;
+    interval?: number;
+    error?: string;
+    error_description?: string;
+  }>('https://github.com/login/device/code', '/api/github/device/code', {
+    client_id: cleanId,
+    scope: 'repo workflow',
+  });
+
+  if (data.error || !data.device_code || !data.user_code) {
+    throw new Error(
+      data.error_description ||
+        (data.error === 'device_flow_disabled'
+          ? 'Enable "Device Flow" in your GitHub OAuth App settings first.'
+          : data.error || 'Could not start GitHub Device Flow.')
+    );
+  }
+
+  return {
+    deviceCode: data.device_code,
+    userCode: data.user_code,
+    verificationUri: data.verification_uri || 'https://github.com/login/device',
+    expiresIn: data.expires_in || 900,
+    interval: Math.max(5, data.interval || 5),
+  };
+}
+
+export async function pollGitHubDeviceToken(
+  clientId: string,
+  deviceCode: string
+): Promise<
+  | { status: 'pending'; interval?: number }
+  | { status: 'authorized'; account: GitHubAccountStatus; accessToken: string }
+> {
+  const data = await postGitHubOAuthJson<{
+    access_token?: string;
+    error?: string;
+    error_description?: string;
+    interval?: number;
+  }>('https://github.com/login/oauth/access_token', '/api/github/device/token', {
+    client_id: clientId.trim(),
+    device_code: deviceCode,
+    grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+  });
+
+  if (data.access_token) {
+    const account = await verifyGitHubToken(data.access_token);
+    return { status: 'authorized', account, accessToken: data.access_token };
+  }
+
+  if (data.error === 'authorization_pending') {
+    return { status: 'pending' };
+  }
+  if (data.error === 'slow_down') {
+    return { status: 'pending', interval: Math.max(10, data.interval || 10) };
+  }
+  throw new Error(data.error_description || data.error || 'Device sign-in expired or was denied.');
+}
+
 export function getGitHubAccountStatus(): GitHubAccountStatus {
   const token = getSavedGitHubToken();
   if (!token) {
@@ -93,7 +240,7 @@ async function ghFetch<T = unknown>(
 ): Promise<{ ok: boolean; status: number; data: T }> {
   const token = (overrideToken ?? getSavedGitHubToken()).trim();
   if (!token) {
-    throw new Error('Connect your GitHub Personal Access Token in the Connect tab first.');
+    throw new Error('Sign in to your GitHub account in the Connect tab (or Studio → Set) first.');
   }
   const url = endpoint.startsWith('http') ? endpoint : `${GH_API}${endpoint}`;
   const headers: Record<string, string> = {
@@ -120,7 +267,7 @@ async function ghFetch<T = unknown>(
 export async function verifyGitHubToken(overrideToken?: string): Promise<GitHubAccountStatus> {
   const token = (overrideToken ?? getSavedGitHubToken()).trim();
   if (!token) {
-    throw new Error('Paste a GitHub Personal Access Token (ghp_... or github_pat_...).');
+    throw new Error('Tap "Sign in on GitHub ↗", copy the generated token, then tap "Paste & Sign In".');
   }
   const res = await ghFetch<{
     login?: string;

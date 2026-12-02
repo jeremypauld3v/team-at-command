@@ -72,9 +72,9 @@ export const ISO_NAP_SPOTS: IdleActivitySpot[] = [
 ];
 
 export const ISO_GYM_SPOTS: IdleActivitySpot[] = [
-  { id: 'gym-treadmill-1', kind: 'gym_treadmill', pos: { gx: 11.45, gy: 7.25 }, facing: 'nw' },
-  { id: 'gym-weights-1', kind: 'gym_weights', pos: { gx: 13.35, gy: 7.45 }, facing: 'sw' },
-  { id: 'gym-weights-2', kind: 'gym_weights', pos: { gx: 14.35, gy: 8.35 }, facing: 'se' },
+  { id: 'gym-treadmill-1', kind: 'gym_treadmill', pos: { gx: 11.35, gy: 7.05 }, facing: 'nw' },
+  { id: 'gym-weights-1', kind: 'gym_weights', pos: { gx: 13.65, gy: 7.1 }, facing: 'sw' },
+  { id: 'gym-weights-2', kind: 'gym_weights', pos: { gx: 14.45, gy: 8.65 }, facing: 'se' },
 ];
 
 export const ISO_CHAT_PAIRS: IdleChatPairSpot[] = [

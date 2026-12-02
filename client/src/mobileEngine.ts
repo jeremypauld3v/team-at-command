@@ -1001,20 +1001,57 @@ function isTransientNetworkOrServerError(msg: string): boolean {
   );
 }
 
-async function waitForRetryBackoff(ms: number): Promise<void> {
-  if (typeof window !== 'undefined' && typeof navigator !== 'undefined' && navigator.onLine === false) {
+function isBackgroundedOrOffline(): boolean {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    return true;
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return true;
+  }
+  return false;
+}
+
+async function waitUntilForegroundAndOnline(maxWaitMs = 15 * 60 * 1000): Promise<void> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    await new Promise((r) => setTimeout(r, 1500));
+    return;
+  }
+  if (isBackgroundedOrOffline()) {
     await new Promise<void>((resolve) => {
       let settled = false;
-      const done = () => {
+      const checkReady = () => {
+        if (settled) return;
+        if (!isBackgroundedOrOffline()) {
+          settled = true;
+          cleanup();
+          resolve();
+        }
+      };
+      const forceDone = () => {
         if (settled) return;
         settled = true;
-        window.removeEventListener('online', done);
-        window.clearTimeout(timer);
+        cleanup();
         resolve();
       };
-      const timer = window.setTimeout(done, Math.max(ms, 4500));
-      window.addEventListener('online', done, { once: true });
+      const cleanup = () => {
+        document.removeEventListener('visibilitychange', checkReady);
+        window.removeEventListener('focus', checkReady);
+        window.removeEventListener('online', checkReady);
+        window.clearTimeout(timer);
+      };
+      const timer = window.setTimeout(forceDone, maxWaitMs);
+      document.addEventListener('visibilitychange', checkReady);
+      window.addEventListener('focus', checkReady);
+      window.addEventListener('online', checkReady);
     });
+  }
+  // Allow Android DNS & network interface 1.4s to finish re-binding after returning from background
+  await new Promise((r) => setTimeout(r, 1400));
+}
+
+async function waitForRetryBackoff(ms: number): Promise<void> {
+  if (isBackgroundedOrOffline()) {
+    await waitUntilForegroundAndOnline();
     return;
   }
   await new Promise((r) => setTimeout(r, ms));
@@ -1039,12 +1076,13 @@ async function callDirectAiWithFallback(params: {
       ? Array.from(new Set([params.model, params.fallbackModel || '', ...GEMINI_MOBILE_FALLBACKS].filter(Boolean)))
       : Array.from(new Set([params.model, params.fallbackModel || ''].filter(Boolean)));
 
-  const retryDelaysMs = [1500, 3500, 7000];
+  const retryDelaysMs = [1500, 3200, 5500, 8500];
   let lastErr: unknown = new Error('AI request failed');
 
   for (let cIdx = 0; cIdx < candidates.length; cIdx++) {
     const m = candidates[cIdx];
-    const maxRetries = cIdx === 0 ? retryDelaysMs.length : 1;
+    const maxRetries = cIdx === 0 ? retryDelaysMs.length : 2;
+    let bgResumes = 0;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
@@ -1057,13 +1095,23 @@ async function callDirectAiWithFallback(params: {
           throw err;
         }
 
-        if (isTransientNetworkOrServerError(msg) && attempt < maxRetries) {
-          params.onRetry?.(attempt + 1, maxRetries, msg);
-          await waitForRetryBackoff(retryDelaysMs[attempt] ?? 4000);
-          continue;
-        }
-
         if (isTransientNetworkOrServerError(msg)) {
+          // Give OS 250ms in case fetch rejected right as the user switched apps
+          await new Promise((r) => setTimeout(r, 250));
+          if (isBackgroundedOrOffline() && bgResumes < 12) {
+            bgResumes += 1;
+            params.onRetry?.(0, maxRetries, 'background-pause');
+            await waitUntilForegroundAndOnline();
+            attempt -= 1; // Do not penalize retry counter when OS suspended background network
+            continue;
+          }
+
+          if (attempt < maxRetries) {
+            params.onRetry?.(attempt + 1, maxRetries, msg);
+            await waitForRetryBackoff(retryDelaysMs[attempt] ?? 4500);
+            continue;
+          }
+
           throw new Error(`Network/API connection dropped (${msg}). Check internet and tap Retry.`);
         }
 
@@ -1150,7 +1198,8 @@ class MobileLocalEngine {
     startedAt: number,
     update: StreamChunkUpdate
   ) {
-    this.liveStreams[projectId] = {
+    const key = `${projectId}:${agentId}`;
+    this.liveStreams[key] = {
       projectId,
       agentId,
       agentName,
@@ -1166,9 +1215,23 @@ class MobileLocalEngine {
     this.emitLiveStreams(false);
   }
 
-  private clearLiveStream(projectId: string) {
-    if (this.liveStreams[projectId]) {
-      delete this.liveStreams[projectId];
+  private clearLiveStream(projectId: string, agentId?: string) {
+    let changed = false;
+    if (agentId) {
+      const key = `${projectId}:${agentId}`;
+      if (this.liveStreams[key]) {
+        delete this.liveStreams[key];
+        changed = true;
+      }
+    } else {
+      for (const k of Object.keys(this.liveStreams)) {
+        if (k === projectId || k.startsWith(`${projectId}:`) || this.liveStreams[k]?.projectId === projectId) {
+          delete this.liveStreams[k];
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
       this.emitLiveStreams(true);
     }
   }
@@ -1509,16 +1572,8 @@ class MobileLocalEngine {
     };
     const next: ProjectAgentVisualState = { ...prev, ...patch };
     bag[agentId] = next;
-    // Mirror onto visible Office agents only when this project is the blueprint's active project
-    if (bpState.activeProjectId === projectId && ag) {
-      ag.status = next.status;
-      ag.currentZone = next.currentZone;
-      ag.targetZone = next.targetZone;
-      ag.speech = next.speech;
-      ag.carryingItem = next.carryingItem;
-      ag.progress = next.progress;
-      ag.currentTaskId = next.currentTaskId;
-    }
+    // Re-sync visible Office floor so working agents from active + parallel projects stay visible!
+    this.applyProjectAgentVisuals(bpState, bpState.activeProjectId);
   }
 
   private applyProjectAgentVisuals(bpState: CompanyStateSnapshot, projectId: string | null) {
@@ -1536,15 +1591,26 @@ class MobileLocalEngine {
     }
     const bag = this.ensureProjectVisuals(bpState, projectId);
     bpState.agents.forEach((a) => {
-      const v = bag[a.id];
-      if (v) {
-        a.status = v.status;
-        a.currentZone = v.currentZone;
-        a.targetZone = v.targetZone;
-        a.speech = v.speech;
-        a.carryingItem = v.carryingItem;
-        a.progress = v.progress;
-        a.currentTaskId = v.currentTaskId;
+      let chosen: ProjectAgentVisualState | undefined = bag[a.id];
+      // If idle on the focused project, check if this agent is actively working on another parallel project!
+      if (!chosen || chosen.status === 'idle') {
+        for (const p of bpState.projects) {
+          if (p.id === projectId || p.status !== 'active') continue;
+          const other = this.projectAgentStates[p.id]?.[a.id];
+          if (other && (other.status === 'working' || other.status === 'handoff')) {
+            chosen = other;
+            break;
+          }
+        }
+      }
+      if (chosen) {
+        a.status = chosen.status;
+        a.currentZone = chosen.currentZone;
+        a.targetZone = chosen.targetZone;
+        a.speech = chosen.speech;
+        a.carryingItem = chosen.carryingItem;
+        a.progress = chosen.progress;
+        a.currentTaskId = chosen.currentTaskId;
       }
     });
   }
@@ -1559,14 +1625,21 @@ class MobileLocalEngine {
     return null;
   }
 
+  private currentProjectRunToken(projectId: string): number {
+    if (!this.projectRunTokens.has(projectId)) {
+      this.projectRunTokens.set(projectId, 1);
+    }
+    return this.projectRunTokens.get(projectId)!;
+  }
+
   private nextProjectRunToken(projectId: string): number {
-    const next = (this.projectRunTokens.get(projectId) ?? 0) + 1;
+    const next = (this.projectRunTokens.get(projectId) ?? 1) + 1;
     this.projectRunTokens.set(projectId, next);
     return next;
   }
 
   private isCurrentProjectRun(projectId: string, token: number): boolean {
-    return this.projectRunTokens.get(projectId) === token;
+    return this.currentProjectRunToken(projectId) === token;
   }
 
   subscribe(listener: (snap: CompanyStateSnapshot) => void): () => void {
@@ -1931,7 +2004,12 @@ class MobileLocalEngine {
 
     const existingTasks = bpState.tasks.filter((t) => t.projectId === projectId);
     const followUpNum = existingTasks.filter((t) => t.title.startsWith('Follow-Up')).length + 1;
+    const busyIds = new Set(
+      existingTasks.filter((t) => t.status === 'in_progress').map((t) => t.assigneeId)
+    );
     const builder =
+      bpState.agents.find((a) => a.modelTier === 'pro' && !busyIds.has(a.id)) ??
+      bpState.agents.find((a) => !busyIds.has(a.id)) ??
       bpState.agents.find((a) => a.modelTier === 'pro') ??
       bpState.agents[bpState.agents.length - 1] ??
       bpState.agents[0];
@@ -1999,7 +2077,7 @@ class MobileLocalEngine {
     instruction: string,
     attachments?: ImageAttachment[]
   ) {
-    const myRun = this.nextProjectRunToken(projectId);
+    const myRun = this.currentProjectRunToken(projectId);
     const bpState = this.blueprints[bpId];
     if (!bpState) return;
     const proj = bpState.projects.find((p) => p.id === projectId);
@@ -2054,17 +2132,20 @@ class MobileLocalEngine {
           if (!this.isCurrentProjectRun(projectId, myRun)) return;
           this.updateLiveStream(projectId, agent.id, agent.name, task.title, startedAt, upd);
         },
-        onRetry: (attempt, maxAttempts) => {
+        onRetry: (attempt, maxAttempts, reason) => {
           if (!this.isCurrentProjectRun(projectId, myRun)) return;
           this.setAgentVisualForProject(bpState, projectId, agent.id, {
-            speech: `Network blip — retrying (${attempt}/${maxAttempts})...`,
+            speech:
+              reason === 'background-pause'
+                ? 'Paused in background — auto-resuming...'
+                : `Network blip — retrying (${attempt}/${maxAttempts})...`,
           });
           this.persistAndEmit();
         },
       });
 
       if (!this.isCurrentProjectRun(projectId, myRun)) {
-        this.clearLiveStream(projectId);
+        this.clearLiveStream(projectId, agent.id);
         return;
       }
 
@@ -2113,11 +2194,11 @@ class MobileLocalEngine {
       // Run QA + Automatic Self-Healing Auto-Fix Loop on updated workspace!
       await this.runOnDeviceQaAutoFixLoop(bpState, proj, myRun);
       if (!this.isCurrentProjectRun(projectId, myRun)) {
-        this.clearLiveStream(projectId);
+        this.clearLiveStream(projectId, agent.id);
         return;
       }
 
-      this.clearLiveStream(projectId);
+      this.clearLiveStream(projectId, agent.id);
       task.status = 'completed';
       task.updatedAt = nowIso();
 
@@ -2134,7 +2215,7 @@ class MobileLocalEngine {
       this.pushActivityTo(bpState, agent.id, agent.name, 'info', `[${proj.title}] Completed ${task.title}`);
       this.persistAndEmit();
     } catch (err) {
-      this.clearLiveStream(projectId);
+      this.clearLiveStream(projectId, agent.id);
       if (!this.isCurrentProjectRun(projectId, myRun)) return;
       const msg = err instanceof Error ? err.message : 'Follow-up AI error';
       const isKeyErr = /no api key|api_key|invalid.*key|unauthorized|401|403/i.test(msg);
@@ -2185,14 +2266,22 @@ class MobileLocalEngine {
     const located = this.findBlueprintStateByProject(projectId);
     if (!located) return this.getSnapshot();
     const { bpId, bpState } = located;
-    const nextTask = bpState.tasks
-      .filter((t) => t.projectId === projectId && t.status !== 'completed')
-      .sort((a, b) => a.stageIndex - b.stageIndex)[0];
+    const blockedTasks = bpState.tasks
+      .filter((t) => t.projectId === projectId && t.status === 'needs_boss_input')
+      .sort((a, b) => a.stageIndex - b.stageIndex);
+    const nextTask =
+      blockedTasks[0] ??
+      bpState.tasks
+        .filter((t) => t.projectId === projectId && t.status !== 'completed' && t.status !== 'in_progress')
+        .sort((a, b) => a.stageIndex - b.stageIndex)[0];
     if (nextTask) {
       const proj = bpState.projects.find((p) => p.id === projectId);
       if (proj) proj.status = 'active';
+      nextTask.status = 'in_progress';
+      nextTask.updatedAt = nowIso();
       this.setAgentVisualForProject(bpState, projectId, nextTask.assigneeId, {
         status: 'working',
+        currentTaskId: nextTask.id,
         speech: 'Retrying stage...',
       });
       this.persistAndEmit();
@@ -2211,7 +2300,7 @@ class MobileLocalEngine {
     startIndex: number,
     revisionNote?: string
   ) {
-    const myRun = this.nextProjectRunToken(projectId);
+    const myRun = this.currentProjectRunToken(projectId);
     const bpState = this.blueprints[bpId];
     const bp = BLUEPRINTS[bpId];
     if (!bpState || !bp) return;
@@ -2276,7 +2365,7 @@ class MobileLocalEngine {
       if (stageDef.kind === 'qa') {
         await this.runOnDeviceQaAutoFixLoop(bpState, proj, myRun);
         if (!this.isCurrentProjectRun(projectId, myRun)) {
-          this.clearLiveStream(projectId);
+          this.clearLiveStream(projectId, agent.id);
           return;
         }
       }
@@ -2301,7 +2390,7 @@ class MobileLocalEngine {
           revisionNote
         );
       } catch (err) {
-        this.clearLiveStream(projectId);
+        this.clearLiveStream(projectId, agent.id);
         if (!this.isCurrentProjectRun(projectId, myRun)) return;
         const msg = err instanceof Error ? err.message : 'AI provider request failed';
         const isKeyErr = /no api key|api_key|invalid.*key|unauthorized|401|403/i.test(msg);
@@ -2318,7 +2407,7 @@ class MobileLocalEngine {
         this.persistAndEmit();
         return;
       }
-      this.clearLiveStream(projectId);
+      this.clearLiveStream(projectId, agent.id);
       if (!this.isCurrentProjectRun(projectId, myRun)) return;
 
       agent.tokensUsed += output.tokens;
@@ -2508,9 +2597,12 @@ class MobileLocalEngine {
           if (!this.isCurrentProjectRun(proj.id, myRun)) return;
           this.updateLiveStream(proj.id, agent.id, agent.name, stage.title, startedAt, upd);
         },
-        onRetry: (attempt, maxAttempts) => {
+        onRetry: (attempt, maxAttempts, reason) => {
           this.setAgentVisualForProject(bpState, proj.id, agent.id, {
-            speech: `Network blip — retrying (${attempt}/${maxAttempts})...`,
+            speech:
+              reason === 'background-pause'
+                ? 'Paused in background — auto-resuming...'
+                : `Network blip — retrying (${attempt}/${maxAttempts})...`,
           });
           this.persistAndEmit();
         },
@@ -2550,9 +2642,12 @@ class MobileLocalEngine {
         if (!this.isCurrentProjectRun(proj.id, myRun)) return;
         this.updateLiveStream(proj.id, agent.id, agent.name, stage.title, startedAt, upd);
       },
-      onRetry: (attempt, maxAttempts) => {
+      onRetry: (attempt, maxAttempts, reason) => {
         this.setAgentVisualForProject(bpState, proj.id, agent.id, {
-          speech: `Network blip — retrying (${attempt}/${maxAttempts})...`,
+          speech:
+            reason === 'background-pause'
+              ? 'Paused in background — auto-resuming...'
+              : `Network blip — retrying (${attempt}/${maxAttempts})...`,
         });
         this.persistAndEmit();
       },
@@ -2791,10 +2886,10 @@ class MobileLocalEngine {
           latestCodeArt.previewHtml = ws.previewHtml ?? undefined;
         }
       } catch {
-        this.clearLiveStream(proj.id);
+        this.clearLiveStream(proj.id, devAgent.id);
         return;
       } finally {
-        this.clearLiveStream(proj.id);
+        this.clearLiveStream(proj.id, devAgent.id);
       }
     }
   }

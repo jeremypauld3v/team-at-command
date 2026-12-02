@@ -25,6 +25,11 @@
   --shadow-modal: 0 24px 60px rgba(0, 0, 0, 0.58);
   --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  --tac-safe-top: env(safe-area-inset-top, 0px);
+}
+
+:root.is-native-android {
+  --tac-safe-top: 34px;
 }
 
 * {
@@ -95,6 +100,10 @@ textarea {
   height: 100dvh;
   overflow: hidden;
   background: #191411;
+}
+
+:root.is-native-android .tac-shell {
+  height: 100%;
 }
 
 /* HEADER */
@@ -1729,10 +1738,11 @@ button.roster-chip.selected {
     grid-template-columns: 1fr;
   }
 
-  /* SOFT KEYBOARD OPEN: fold bottom nav & roster cleanly so input sits right above keyboard with ZERO overlap */
+  /* SOFT KEYBOARD OPEN: fold bottom nav, roster & stream banners cleanly so input sits right above keyboard */
   .tac-shell.keyboard-open .mobile-nav,
   .tac-shell.keyboard-open .roster-strip,
-  .tac-shell.keyboard-open .office-hint-bar {
+  .tac-shell.keyboard-open .office-hint-bar,
+  .tac-shell.keyboard-open .live-streams-stack {
     display: none !important;
   }
 
@@ -2965,7 +2975,7 @@ button.roster-chip.selected {
   background: #181310;
   display: flex;
   flex-direction: column;
-  padding-top: env(safe-area-inset-top);
+  padding-top: var(--tac-safe-top);
   padding-bottom: env(safe-area-inset-bottom);
 }
 
@@ -3627,9 +3637,9 @@ button.roster-chip.selected {
   gap: 3px;
 }
 
-/* ==================== v1.2.0: BLEED-TO-TOP FULLSCREEN OFFICE HUD, TRANSITION, WEATHER & GITHUB ==================== */
+/* ==================== v1.2.1: SPACIOUS SAFE-TOP HUD, MULTI-AGENT STREAMS & GITHUB SIGN-IN ==================== */
 .work-panel {
-  padding-top: env(safe-area-inset-top);
+  padding-top: var(--tac-safe-top);
 }
 
 .office-canvas {
@@ -3643,22 +3653,23 @@ button.roster-chip.selected {
 
 .office-hud-left {
   position: absolute;
-  top: max(10px, env(safe-area-inset-top));
-  left: 10px;
+  top: max(14px, calc(var(--tac-safe-top) + 10px));
+  left: 14px;
   z-index: 12;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 .office-hud-right {
   position: absolute;
-  top: max(10px, env(safe-area-inset-top));
-  right: 10px;
+  top: max(14px, calc(var(--tac-safe-top) + 10px));
+  right: 14px;
   z-index: 11;
   display: flex;
-  align-items: center;
-  gap: 6px;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
 }
 
 .office-dropdown-wrap {
@@ -3670,18 +3681,18 @@ button.roster-chip.selected {
 .canvas-weather-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
+  gap: 7px;
+  padding: 7px 12px;
   border-radius: 99px;
-  background: rgba(24, 18, 14, 0.84);
+  background: rgba(24, 18, 14, 0.86);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 240, 220, 0.16);
+  border: 1px solid rgba(255, 240, 220, 0.18);
   color: #f7f1e7;
-  font-size: 0.74rem;
+  font-size: 0.76rem;
   font-weight: 700;
   cursor: pointer;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
   white-space: nowrap;
   transition: background 140ms ease, border-color 140ms ease, transform 100ms ease;
 }
@@ -3689,37 +3700,58 @@ button.roster-chip.selected {
 .office-dropdown-trigger:hover,
 .office-hud-pill:hover,
 .canvas-weather-pill:hover {
-  background: rgba(38, 29, 23, 0.92);
-  border-color: rgba(94, 234, 212, 0.42);
+  background: rgba(38, 29, 23, 0.94);
+  border-color: rgba(94, 234, 212, 0.45);
 }
 
 .canvas-weather-pill {
-  font-family: var(--font-mono);
-  font-size: 0.69rem;
-  font-weight: 600;
-  color: #efe3d2;
+  font-family: var(--font-sans);
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: #f7f1e7;
 }
 
-.weather-sep {
-  opacity: 0.48;
+.weather-auto-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #5eead4;
+  box-shadow: 0 0 6px rgba(94, 234, 212, 0.85);
+  flex-shrink: 0;
 }
 
 .office-dropdown-menu {
   position: absolute;
-  top: calc(100% + 6px);
+  top: calc(100% + 8px);
   left: 0;
-  min-width: 228px;
-  padding: 5px;
-  border-radius: 12px;
-  background: rgba(26, 20, 16, 0.96);
+  min-width: 242px;
+  padding: 6px;
+  border-radius: 13px;
+  background: rgba(26, 20, 16, 0.97);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(255, 240, 220, 0.18);
-  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+  border: 1px solid rgba(255, 240, 220, 0.2);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.58);
   display: flex;
   flex-direction: column;
   gap: 3px;
   animation: hudMenuIn 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.office-dropdown-meta {
+  padding: 4px 9px 5px;
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  font-weight: 600;
+  color: #cbbba7;
+  border-bottom: 1px solid rgba(255, 240, 220, 0.08);
+  margin-bottom: 2px;
+}
+
+.office-dropdown-sep {
+  height: 1px;
+  background: rgba(255, 240, 220, 0.1);
+  margin: 3px 6px;
 }
 
 @keyframes hudMenuIn {
@@ -3835,19 +3867,68 @@ button.roster-chip.selected {
   box-shadow: 0 0 10px #fbbf24;
 }
 
-@media (max-width: 430px) {
-  .office-hud-pill span {
-    display: none;
-  }
+/* MULTI-AGENT SIMULTANEOUS LIVE PROGRESS STACK */
+.live-streams-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 1px;
+}
 
-  .office-hud-pill {
-    padding: 6px 8px;
-  }
+/* FRIENDLY GITHUB 2-TAP SIGN-IN & OAUTH DEVICE FLOW */
+.gh-signin-box {
+  padding: 10px 11px;
+  border-radius: var(--radius-sm);
+  background: rgba(29, 122, 130, 0.11);
+  border: 1px solid rgba(94, 234, 212, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
 
-  .canvas-weather-pill {
-    font-size: 0.64rem;
-    padding: 5px 8px;
-  }
+.gh-signin-steps {
+  margin: 0;
+  font-size: 0.74rem;
+  line-height: 1.45;
+  color: #dfd2c1;
+}
+
+.gh-device-flow-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.gh-device-drawer {
+  padding: 10px 11px;
+  border-radius: var(--radius-sm);
+  background: #1a1410;
+  border: 1px solid var(--border-warm);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gh-device-code-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: #251d17;
+  border: 1px dashed rgba(251, 191, 36, 0.48);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gh-user-code {
+  margin-top: 3px;
+  font-family: var(--font-mono);
+  font-size: 1.24rem;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: #fde68a;
 }
 
 /* PROJECT SETTINGS, IMPORT & VERSION ROLLBACK DRAWER */
@@ -3952,5 +4033,6 @@ button.roster-chip.selected {
   font-size: 0.64rem;
   color: var(--ink-muted);
 }
+
 
 

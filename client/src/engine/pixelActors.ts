@@ -1,5 +1,5 @@
 import type { AgentAvatar, AgentProfile, OfficeTheme } from '../../../shared/types';
-import { gridToIso, ISO_WORLD_H, ISO_WORLD_W, type FacingDir, type GridPoint } from './isometric';
+import { gridToIso, ISO_WORLD_W, type FacingDir, type GridPoint } from './isometric';
 import type { ResolvedWeather } from './sprites';
 
 export type IdlePose =
@@ -591,7 +591,173 @@ export function drawDynamicStudioLighting(
 }
 
 /**
- * Cozy Exterior Cutaway Weather Particles (Rain, Thunderstorm Flash, Snow, Sakura Breeze)
+ * Fullscreen Exterior Sky & Atmospheric Weather Backdrop (drawn in screen-space BEHIND the cutaway studio
+ * so rain, snow, storm lightning, and sakura fill 100% of the viewport outside without raining on indoor desks!).
+ */
+export function drawExteriorSkyWeather(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  isNight: boolean,
+  weather: ResolvedWeather,
+  time: number
+) {
+  ctx.save();
+
+  // Subtle cozy horizon/cloud atmospheric bands so the backdrop feels like a living lo-fi sky
+  const mistGrad = ctx.createRadialGradient(w * 0.5, h * 0.36, 20, w * 0.5, h * 0.42, Math.max(w, h) * 0.72);
+  if (weather === 'rain' || weather === 'storm') {
+    mistGrad.addColorStop(0, weather === 'storm' ? 'rgba(56, 89, 138, 0.24)' : 'rgba(71, 112, 158, 0.22)');
+    mistGrad.addColorStop(0.6, 'rgba(20, 32, 52, 0.12)');
+    mistGrad.addColorStop(1, 'rgba(8, 12, 20, 0)');
+  } else if (weather === 'snow') {
+    mistGrad.addColorStop(0, isNight ? 'rgba(125, 168, 214, 0.18)' : 'rgba(186, 230, 253, 0.22)');
+    mistGrad.addColorStop(1, 'rgba(15, 23, 42, 0)');
+  } else if (weather === 'sakura') {
+    mistGrad.addColorStop(0, 'rgba(244, 114, 182, 0.16)');
+    mistGrad.addColorStop(1, 'rgba(24, 16, 28, 0)');
+  } else {
+    mistGrad.addColorStop(0, isNight ? 'rgba(56, 78, 122, 0.16)' : 'rgba(251, 191, 36, 0.11)');
+    mistGrad.addColorStop(1, 'rgba(15, 12, 10, 0)');
+  }
+  ctx.fillStyle = mistGrad;
+  ctx.fillRect(0, 0, w, h);
+
+  // Drifting pixel cloud silhouettes in upper exterior sky
+  const cloudCount = 4;
+  for (let c = 0; c < cloudCount; c++) {
+    const cw = 84 + (c % 2) * 34;
+    const cx = ((c * 173 + time * (0.008 + c * 0.002)) % (w + cw * 2)) - cw;
+    const cy = 26 + c * 28 + Math.sin(time * 0.0007 + c) * 4;
+    ctx.fillStyle =
+      weather === 'rain' || weather === 'storm'
+        ? 'rgba(51, 68, 94, 0.28)'
+        : weather === 'sakura'
+          ? 'rgba(251, 207, 232, 0.1)'
+          : 'rgba(148, 163, 184, 0.1)';
+    ctx.fillRect(Math.round(cx), Math.round(cy), cw, 10);
+    ctx.fillRect(Math.round(cx + 14), Math.round(cy - 7), cw - 28, 7);
+  }
+
+  if (weather === 'clear') {
+    ctx.restore();
+    return;
+  }
+
+  const hash01 = (n: number): number => {
+    const x = Math.sin(n * 127.1 + 311.7) * 43758.5453123;
+    return x - Math.floor(x);
+  };
+
+  if (weather === 'rain' || weather === 'storm') {
+    const isStorm = weather === 'storm';
+    const spanW = w + 180;
+    const spanH = h + 120;
+
+    // Layer 1: Distant fine misty rain streaks
+    const farCount = isStorm ? 85 : 60;
+    ctx.strokeStyle = isStorm ? 'rgba(148, 197, 235, 0.22)' : 'rgba(148, 197, 235, 0.18)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 0; i < farCount; i++) {
+      const seedX = hash01(i * 1.7 + 11) * spanW;
+      const seedY = hash01(i * 2.3 + 97) * spanH;
+      const spdMul = 0.88 + hash01(i * 3.1 + 5) * 0.24;
+      const t = time * (isStorm ? 0.58 : 0.44) * spdMul;
+      const rx = ((seedX - t * 0.24) % spanW + spanW) % spanW - 60;
+      const ry = ((seedY + t) % spanH) - 60;
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(rx - 4, ry + 15);
+    }
+    ctx.stroke();
+
+    // Layer 2: Mid-ground crisp lo-fi diagonal rain
+    const midCount = isStorm ? 64 : 44;
+    ctx.strokeStyle = isStorm ? 'rgba(125, 211, 252, 0.42)' : 'rgba(125, 211, 252, 0.34)';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    for (let i = 0; i < midCount; i++) {
+      const seedX = hash01(i * 2.9 + 211) * spanW;
+      const seedY = hash01(i * 3.7 + 307) * spanH;
+      const spdMul = 0.9 + hash01(i * 4.3 + 19) * 0.22;
+      const t = time * (isStorm ? 0.86 : 0.68) * spdMul;
+      const rx = ((seedX - t * 0.26) % spanW + spanW) % spanW - 60;
+      const ry = ((seedY + t) % spanH) - 60;
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(rx - 6.5, ry + 24);
+    }
+    ctx.stroke();
+
+    // Layer 3: Foreground glistening pixel raindrops with bright tip glint
+    const nearCount = isStorm ? 32 : 20;
+    ctx.strokeStyle = isStorm ? 'rgba(224, 242, 254, 0.62)' : 'rgba(186, 230, 253, 0.5)';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    for (let i = 0; i < nearCount; i++) {
+      const seedX = hash01(i * 5.1 + 503) * spanW;
+      const seedY = hash01(i * 6.7 + 619) * spanH;
+      const spdMul = 0.9 + hash01(i * 7.3 + 43) * 0.2;
+      const t = time * (isStorm ? 1.14 : 0.92) * spdMul;
+      const rx = ((seedX - t * 0.27) % spanW + spanW) % spanW - 60;
+      const ry = ((seedY + t) % spanH) - 60;
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(rx - 8.5, ry + 31);
+    }
+    ctx.stroke();
+
+    // Distant sheet-lightning sky illumination in storm mode
+    if (isStorm) {
+      const cycle = time % 9800;
+      if (cycle < 110 || (cycle > 175 && cycle < 255)) {
+        const flashAlpha = cycle < 110 ? 0.22 : 0.14;
+        ctx.fillStyle = `rgba(224, 242, 254, ${flashAlpha})`;
+        ctx.fillRect(0, 0, w, h);
+      }
+    }
+  } else if (weather === 'snow') {
+    const spanW = w + 80;
+    const spanH = h + 80;
+    for (let i = 0; i < 68; i++) {
+      const depth = i % 3; // 0=far, 1=mid, 2=near crystal
+      const spd = depth === 0 ? 0.032 : depth === 1 ? 0.052 : 0.075;
+      const sway = Math.sin(time * 0.0016 + i * 1.3) * (depth === 2 ? 20 : 12);
+      const sx = (((hash01(i * 3.1 + 71) * spanW + sway) % spanW) + spanW) % spanW - 40;
+      const sy = ((hash01(i * 4.7 + 149) * spanH + time * spd) % spanH) - 40;
+      if (depth === 2 && i % 6 === 0) {
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+        const px = Math.round(sx);
+        const py = Math.round(sy);
+        ctx.fillRect(px, py - 2, 2, 6);
+        ctx.fillRect(px - 2, py, 6, 2);
+      } else {
+        const sz = depth === 0 ? 2 : 3;
+        ctx.fillStyle = depth === 0 ? 'rgba(226, 232, 240, 0.45)' : 'rgba(248, 250, 252, 0.78)';
+        ctx.fillRect(Math.round(sx), Math.round(sy), sz, sz);
+      }
+    }
+  } else if (weather === 'sakura') {
+    const spanW = w + 100;
+    const spanH = h + 80;
+    for (let i = 0; i < 48; i++) {
+      const depth = i % 3;
+      const sway = Math.sin(time * 0.002 + i * 1.7) * 22;
+      const sx = (((i * 139.5 + time * (0.035 + depth * 0.014) + sway) % spanW) + spanW) % spanW - 50;
+      const sy = ((i * 91.1 + time * (0.042 + depth * 0.015)) % spanH) - 40;
+      const px = Math.round(sx);
+      const py = Math.round(sy);
+      ctx.fillStyle = i % 2 === 0 ? 'rgba(244, 114, 182, 0.82)' : 'rgba(251, 207, 232, 0.78)';
+      ctx.fillRect(px, py, depth === 2 ? 5 : 3, 2);
+      ctx.fillStyle = 'rgba(253, 242, 248, 0.85)';
+      ctx.fillRect(px + 1, py + 2, 2, 1);
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Exterior Roofline & Window-Ledge Weather Details (drawn in isometric world-space ONLY on the outer
+ * architectural wall tops & exterior slab edge — keeping the cozy interior 100% dry!).
  */
 export function drawWeatherAtmosphere(
   ctx: CanvasRenderingContext2D,
@@ -602,43 +768,46 @@ export function drawWeatherAtmosphere(
 
   ctx.save();
   if (weather === 'rain' || weather === 'storm') {
-    const count = weather === 'storm' ? 68 : 44;
-    ctx.strokeStyle =
-      weather === 'storm' ? 'rgba(186, 230, 253, 0.42)' : 'rgba(186, 230, 253, 0.3)';
-    ctx.lineWidth = 1.3;
-    ctx.beginPath();
-    for (let i = 0; i < count; i++) {
-      const rx = ((i * 97 + time * (weather === 'storm' ? 0.22 : 0.15)) % (ISO_WORLD_W + 120)) - 60;
-      const ry = ((i * 61 + time * (weather === 'storm' ? 0.52 : 0.38)) % (ISO_WORLD_H + 80)) - 40;
-      ctx.moveTo(rx, ry);
-      ctx.lineTo(rx - 6, ry + 14);
-    }
-    ctx.stroke();
+    const splashCount = weather === 'storm' ? 18 : 12;
+    for (let i = 0; i < splashCount; i++) {
+      const phase = ((time * 0.0045 + i * 0.37) % 1);
+      if (phase > 0.72) continue;
+      const alongRightWall = i % 2 === 0;
+      const gx = alongRightWall ? 0.6 + ((i * 2.35) % 14.8) : -0.13;
+      const gy = alongRightWall ? -0.13 : 0.6 + ((i * 1.95) % 12.8);
+      const pt = gridToIso(gx, gy, 74);
+      const alpha = (1 - phase / 0.72) * 0.75;
+      const spread = 1.5 + phase * 5.5;
 
-    // Cozy subtle distant lightning flash every ~11s in storm mode
-    if (weather === 'storm') {
-      const cycle = time % 11500;
-      if (cycle < 140 || (cycle > 210 && cycle < 290)) {
-        ctx.fillStyle = 'rgba(224, 242, 254, 0.14)';
-        ctx.fillRect(-60, -60, ISO_WORLD_W + 120, ISO_WORLD_H + 120);
+      ctx.strokeStyle = `rgba(186, 230, 253, ${alpha.toFixed(3)})`;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.ellipse(pt.x, pt.y, spread, spread * 0.45, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      if (phase < 0.35) {
+        ctx.fillStyle = `rgba(224, 242, 254, ${alpha.toFixed(3)})`;
+        ctx.fillRect(Math.round(pt.x - 2), Math.round(pt.y - 3 - phase * 5), 1.5, 2);
+        ctx.fillRect(Math.round(pt.x + 1.5), Math.round(pt.y - 2.5 - phase * 5), 1.5, 2);
       }
     }
   } else if (weather === 'snow') {
-    for (let i = 0; i < 42; i++) {
-      const sway = Math.sin(time * 0.0018 + i) * 14;
-      const sx = ((i * 89 + sway + ISO_WORLD_W) % ISO_WORLD_W);
-      const sy = ((i * 53 + time * 0.055) % ISO_WORLD_H);
-      const sz = i % 3 === 0 ? 3 : 2;
-      ctx.fillStyle = 'rgba(248, 250, 252, 0.72)';
-      ctx.fillRect(Math.round(sx), Math.round(sy), sz, sz);
+    // Soft pixel snow dusting resting on top of the cutaway walls
+    ctx.fillStyle = 'rgba(241, 245, 249, 0.65)';
+    for (let s = 0; s < 14; s++) {
+      const ptA = gridToIso(0.8 + s * 1.08, -0.14, 74.5);
+      ctx.fillRect(Math.round(ptA.x - 4), Math.round(ptA.y - 1), 8, 2);
+      if (s < 12) {
+        const ptB = gridToIso(-0.14, 0.8 + s * 1.08, 74.5);
+        ctx.fillRect(Math.round(ptB.x - 4), Math.round(ptB.y - 1), 7, 2);
+      }
     }
   } else if (weather === 'sakura') {
-    for (let i = 0; i < 32; i++) {
-      const sway = Math.sin(time * 0.0022 + i * 1.7) * 18;
-      const sx = ((i * 103 + time * 0.045 + sway + ISO_WORLD_W) % ISO_WORLD_W);
-      const sy = ((i * 67 + time * 0.05) % ISO_WORLD_H);
-      ctx.fillStyle = i % 2 === 0 ? 'rgba(249, 168, 212, 0.78)' : 'rgba(251, 207, 232, 0.72)';
-      ctx.fillRect(Math.round(sx), Math.round(sy), 4, 3);
+    // Resting cherry blossom petals along the top wall cap
+    for (let s = 0; s < 10; s++) {
+      const pt = gridToIso(1.1 + s * 1.45, -0.12, 74.5);
+      ctx.fillStyle = s % 2 === 0 ? '#f472b6' : '#fbcfe8';
+      ctx.fillRect(Math.round(pt.x), Math.round(pt.y - 1), 3, 2);
     }
   }
   ctx.restore();

@@ -42,6 +42,7 @@ import {
 } from './officeMap';
 import {
   drawDynamicStudioLighting,
+  drawExteriorSkyWeather,
   drawPixelCharacter,
   drawPixelCharacterOverlay,
   drawWeatherAtmosphere,
@@ -190,7 +191,7 @@ function resolveWeather(mode: WeatherMode, theme: OfficeTheme, tickMin: number):
   return slot === 0 ? 'clear' : slot === 1 ? 'rain' : slot === 2 ? 'sakura' : 'clear';
 }
 
-function formatWeatherBadge(mode: WeatherMode, resolved: ResolvedWeather): string {
+function formatWeatherBadge(resolved: ResolvedWeather): string {
   const map: Record<ResolvedWeather, string> = {
     clear: '☀️ Clear',
     rain: '🌧️ Rain',
@@ -198,13 +199,14 @@ function formatWeatherBadge(mode: WeatherMode, resolved: ResolvedWeather): strin
     snow: '❄️ Snow',
     sakura: '🌸 Sakura',
   };
-  return mode === 'auto' ? `${map[resolved]} · Auto` : map[resolved];
+  return map[resolved];
 }
 
 function formatClockOnly(theme: OfficeTheme): string {
   const icon = theme === 'daylight' ? '☀' : theme === 'golden' ? '🌅' : '🌙';
   const time = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-  return `${icon} ${time}`;
+  const label = theme === 'daylight' ? 'Daylight' : theme === 'golden' ? 'Golden Hour' : 'Night';
+  return `${icon} ${time} · ${label}`;
 }
 
 const BLUEPRINT_OPTIONS: Array<{
@@ -792,6 +794,9 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
             ctx.globalAlpha = 1;
           }
 
+          // Fullscreen exterior lo-fi sky weather BEHIND the studio (never rains on indoor desks!)
+          drawExteriorSkyWeather(ctx, w, h, pal.isNight, p.resolvedWeather, now);
+
           const baseScale = Math.min(w / ISO_WORLD_W, h / ISO_WORLD_H);
           const scale = baseScale * zoom;
           const ox = (w - ISO_WORLD_W * scale) / 2 + pan.x;
@@ -1059,7 +1064,13 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
     };
   };
 
-  const clampZoom = (z: number) => Math.max(0.75, Math.min(3.2, z));
+  const clampZoom = (z: number) => {
+    const minZ =
+      typeof window !== 'undefined' && window.innerWidth < 640 && window.innerHeight > window.innerWidth
+        ? 0.94
+        : 0.78;
+    return Math.max(minZ, Math.min(3.2, z));
+  };
 
   const beginPinch = () => {
     const pts = Array.from(pointersRef.current.values());
@@ -1240,9 +1251,9 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
         onWheel={handleWheel}
       />
 
-      {/* FLOATING TOP-LEFT GLASS HUD: Office Switcher Dropdown + Standup */}
+      {/* FLOATING TOP-LEFT GLASS HUD: Single Clean Studio Dropdown (with Standup & Clock inside) */}
       <div className="office-hud-left">
-        {onSwitchBlueprint && (
+        {onSwitchBlueprint ? (
           <div className="office-dropdown-wrap">
             <button
               type="button"
@@ -1271,6 +1282,7 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
 
             {dropdownOpen && (
               <div className="office-dropdown-menu" data-testid="office-switcher-menu" role="menu">
+                <div className="office-dropdown-meta">{clockLabel}</div>
                 {BLUEPRINT_OPTIONS.map((opt) => {
                   const isAct = opt.id === blueprintId;
                   return (
@@ -1304,34 +1316,54 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
                     </button>
                   );
                 })}
+
+                <div className="office-dropdown-sep" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="office-standup-item"
+                  className={`office-dropdown-item ${standupActive ? 'active' : ''}`}
+                  onClick={() => {
+                    setDropdownOpen(false);
+                    onClickConference();
+                  }}
+                >
+                  <div className="office-opt-icon" style={{ color: '#5eead4' }}>
+                    <Users size={14} />
+                  </div>
+                  <div className="office-opt-copy">
+                    <strong>{standupActive ? 'Standup in Progress' : 'Call Team Standup'}</strong>
+                    <small>Gather roster in Conference Room</small>
+                  </div>
+                </button>
               </div>
             )}
           </div>
+        ) : (
+          <button
+            type="button"
+            className="office-hud-pill"
+            onClick={onClickConference}
+            title="Call Conference Room Standup"
+          >
+            <Users size={13} />
+            <span>Standup</span>
+          </button>
         )}
-
-        <button
-          type="button"
-          className="office-hud-pill"
-          onClick={onClickConference}
-          title="Call Conference Room Standup"
-        >
-          <Users size={13} />
-          <span>Standup</span>
-        </button>
       </div>
 
-      {/* FLOATING TOP-RIGHT GLASS HUD: Cozy Clock + Weather Cycle Pill + Camera Reset */}
+      {/* FLOATING TOP-RIGHT GLASS HUD: Compact Weather Pill + Vertically Stacked Camera Reset */}
       <div className="office-hud-right">
         <button
           type="button"
           className="canvas-weather-pill"
           data-testid="weather-toggle-btn"
           onClick={handleCycleWeather}
-          title="Tap to cycle cozy weather (Auto, Rain, Storm, Snow, Sakura, Clear)"
+          title={`Weather: ${weatherMode.toUpperCase()} — Tap to cycle (Auto, Rain, Storm, Snow, Sakura, Clear)`}
         >
-          <span>{clockLabel}</span>
-          <span className="weather-sep">·</span>
-          <span>{formatWeatherBadge(weatherMode, resolvedWeather)}</span>
+          <span>{formatWeatherBadge(resolvedWeather)}</span>
+          {weatherMode === 'auto' && <span className="weather-auto-dot" title="Auto weather" />}
         </button>
 
         {isCameraMoved && (

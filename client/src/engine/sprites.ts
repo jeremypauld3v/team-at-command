@@ -273,30 +273,56 @@ export function drawIsoStudioFloorAndWalls(
       ctx.fillRect(cx - 6, cy - 4, 14, 4);
     }
 
-    // Weather inside window glass!
+    // Weather inside panoramic window glass (full bounding box + glass droplets!)
+    const winMinX = Math.min(p0.x, p3.x) - 4;
+    const winSpanX = Math.max(40, Math.max(p1.x, p2.x) - winMinX + 8);
+    const winMinY = Math.min(p2.y, p3.y) - 4;
+    const winSpanY = Math.max(48, Math.max(p0.y, p1.y) - winMinY + 8);
+
     if (weather === 'rain' || weather === 'storm') {
-      ctx.strokeStyle = 'rgba(186, 230, 253, 0.65)';
-      ctx.lineWidth = 1.2;
-      for (let r = 0; r < 7; r++) {
-        const rx = p0.x + ((r * 13 + idx * 9 + time * 0.04) % 56);
-        const ry = p3.y + ((r * 19 + time * 0.11) % 44);
-        ctx.beginPath();
+      const isStorm = weather === 'storm';
+      // Fast diagonal rain outside the window
+      ctx.strokeStyle = isStorm ? 'rgba(224, 242, 254, 0.75)' : 'rgba(186, 230, 253, 0.65)';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      for (let r = 0; r < (isStorm ? 16 : 11); r++) {
+        const rx = winMinX + (((r * 17.3 + idx * 13 - time * 0.09) % winSpanX + winSpanX) % winSpanX);
+        const ry = winMinY + ((r * 23.1 + time * (isStorm ? 0.34 : 0.25)) % winSpanY);
         ctx.moveTo(rx, ry);
-        ctx.lineTo(rx - 3, ry + 8);
-        ctx.stroke();
+        ctx.lineTo(rx - 3.5, ry + 11);
+      }
+      ctx.stroke();
+
+      // Cozy condensation water beads slowly trickling down the window glass
+      ctx.fillStyle = 'rgba(224, 242, 254, 0.85)';
+      for (let b = 0; b < 5; b++) {
+        const bx = winMinX + 8 + ((b * 13 + idx * 7) % (winSpanX - 14));
+        const by = winMinY + ((b * 19 + time * 0.022 + idx * 11) % winSpanY);
+        ctx.fillRect(Math.round(bx), Math.round(by), 2, 3);
+        ctx.fillStyle = 'rgba(186, 230, 253, 0.35)';
+        ctx.fillRect(Math.round(bx), Math.round(by - 5), 1, 5);
+        ctx.fillStyle = 'rgba(224, 242, 254, 0.85)';
+      }
+
+      if (isStorm) {
+        const cycle = time % 9800;
+        if (cycle < 110 || (cycle > 175 && cycle < 255)) {
+          ctx.fillStyle = 'rgba(224, 242, 254, 0.35)';
+          ctx.fillRect(winMinX, winMinY, winSpanX, winSpanY);
+        }
       }
     } else if (weather === 'snow') {
       ctx.fillStyle = '#ffffff';
-      for (let s = 0; s < 6; s++) {
-        const sx = p0.x + ((s * 14 + Math.sin(time * 0.002 + s) * 6 + idx * 11) % 54);
-        const sy = p3.y + ((s * 17 + time * 0.03) % 44);
-        ctx.fillRect(Math.round(sx), Math.round(sy), 2.5, 2.5);
+      for (let s = 0; s < 9; s++) {
+        const sx = winMinX + (((s * 14 + Math.sin(time * 0.002 + s) * 6 + idx * 11) % winSpanX + winSpanX) % winSpanX);
+        const sy = winMinY + ((s * 17 + time * 0.035) % winSpanY);
+        ctx.fillRect(Math.round(sx), Math.round(sy), s % 2 === 0 ? 3 : 2, s % 2 === 0 ? 3 : 2);
       }
     } else if (weather === 'sakura') {
-      ctx.fillStyle = '#f9a8d4';
-      for (let s = 0; s < 5; s++) {
-        const sx = p0.x + ((s * 15 + time * 0.025 + idx * 9) % 54);
-        const sy = p3.y + ((s * 17 + time * 0.028) % 44);
+      for (let s = 0; s < 8; s++) {
+        const sx = winMinX + (((s * 15 + time * 0.028 + idx * 9) % winSpanX + winSpanX) % winSpanX);
+        const sy = winMinY + ((s * 17 + time * 0.032) % winSpanY);
+        ctx.fillStyle = s % 2 === 0 ? '#f472b6' : '#fbcfe8';
         ctx.fillRect(Math.round(sx), Math.round(sy), 3, 2);
       }
     }

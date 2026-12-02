@@ -1,8 +1,9 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   Cpu,
   Database,
   Download,
@@ -28,8 +29,15 @@ import { AI_PROVIDERS, getEffortCapabilities } from '../../../shared/aiProviders
 import type { RuntimeConnectionMode } from '../api';
 import {
   getGitHubAccountStatus,
+  getSavedGitHubClientId,
+  GITHUB_NEW_OAUTH_APP_URL,
+  GITHUB_QUICK_AUTH_URL,
+  looksLikeGitHubToken,
+  pollGitHubDeviceToken,
   saveGitHubToken,
+  startGitHubDeviceFlow,
   verifyGitHubToken,
+  type GitHubDeviceFlowChallenge,
 } from '../githubClient';
 
 interface ConnectPanelProps {
@@ -145,6 +153,13 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
   const [ghTokenDraft, setGhTokenDraft] = useState('');
   const [ghBusy, setGhBusy] = useState(false);
   const [ghMsg, setGhMsg] = useState('');
+  const [ghMsgOk, setGhMsgOk] = useState(true);
+  const [awaitingGhClipboard, setAwaitingGhClipboard] = useState(false);
+
+  const [showDeviceFlow, setShowDeviceFlow] = useState(false);
+  const [oauthClientId, setOauthClientId] = useState<string>(() => getSavedGitHubClientId());
+  const [deviceChallenge, setDeviceChallenge] = useState<GitHubDeviceFlowChallenge | null>(null);
+  const [devicePolling, setDevicePolling] = useState(false);
 
   const activeProj =
     state.projects.find((p) => p.id === state.activeProjectId) ?? state.projects[0] ?? null;
@@ -152,33 +167,160 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
   const budgetCapLabel =
     state.settings.budgetCapUsd <= 0 ? '∞ Unlimited' : `$${state.settings.budgetCapUsd.toFixed(2)}`;
 
-  const handleConnectGitHub = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const finalizeGitHubTokenConnect = async (rawToken?: string) => {
     setGhBusy(true);
     setGhMsg('');
     try {
-      const tokenToVerify = ghTokenDraft.trim() || undefined;
-      const acct = await verifyGitHubToken(tokenToVerify);
+      const clean = rawToken?.trim() || ghTokenDraft.trim() || undefined;
+      const acct = await verifyGitHubToken(clean);
       setGhAccount(acct);
-      if (ghTokenDraft.trim()) {
+      if (clean) {
         await onUpdateIntegration('github', {
           enabled: true,
-          secrets: { token: ghTokenDraft.trim() },
+          secrets: { token: clean },
         });
         setGhTokenDraft('');
       }
-      setGhMsg(`Connected as @${acct.login}! Bind repos per project in Studio → ⚙ Set.`);
+      setAwaitingGhClipboard(false);
+      setDeviceChallenge(null);
+      setDevicePolling(false);
+      setGhMsgOk(true);
+      setGhMsg(`Signed in as @${acct.login}! Link repos per project in Studio → ⚙ Set.`);
     } catch (err) {
-      setGhMsg(err instanceof Error ? err.message : 'GitHub verification failed');
+      setGhMsgOk(false);
+      setGhMsg(err instanceof Error ? err.message : 'GitHub sign-in failed');
     } finally {
       setGhBusy(false);
     }
   };
 
+  const handleConnectGitHub = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await finalizeGitHubTokenConnect();
+  };
+
+  const handleOpenGitHubSignIn = () => {
+    setAwaitingGhClipboard(true);
+    setGhMsgOk(true);
+    setGhMsg('Sign in on GitHub, tap green "Generate token" → Copy, then tap "Paste & Sign In"!');
+    window.open(GITHUB_QUICK_AUTH_URL, '_blank', 'noopener,noreferrer');
+  };
+
+  const handlePasteAndSignIn = async () => {
+    setGhMsg('');
+    try {
+      if (!navigator.clipboard?.readText) {
+        throw new Error('Clipboard access unavailable — long-press the box below to paste.');
+      }
+      const clip = (await navigator.clipboard.readText()).trim();
+      if (!clip) {
+        throw new Error('Clipboard is empty — copy the token from GitHub first.');
+      }
+      setGhTokenDraft(clip);
+      await finalizeGitHubTokenConnect(clip);
+    } catch (err) {
+      setGhMsgOk(false);
+      setGhMsg(
+        err instanceof Error
+          ? err.message
+          : 'Could not read clipboard — paste into the field below and tap Sign In.'
+      );
+    }
+  };
+
+  // Auto-detect copied GitHub token when returning from GitHub browser tab if clipboard read is allowed
+  useEffect(() => {
+    if (!awaitingGhClipboard) return;
+    const tryAutoClipboard = async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const clip = (await navigator.clipboard.readText()).trim();
+        if (looksLikeGitHubToken(clip)) {
+          await finalizeGitHubTokenConnect(clip);
+        }
+      } catch {
+        // User can tap "Paste & Sign In" explicitly
+      }
+    };
+    window.addEventListener('focus', tryAutoClipboard);
+    document.addEventListener('visibilitychange', tryAutoClipboard);
+    return () => {
+      window.removeEventListener('focus', tryAutoClipboard);
+      document.removeEventListener('visibilitychange', tryAutoClipboard);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [awaitingGhClipboard]);
+
+  const handleStartDeviceCode = async () => {
+    setGhBusy(true);
+    setGhMsg('');
+    try {
+      const ch = await startGitHubDeviceFlow(oauthClientId);
+      setDeviceChallenge(ch);
+      setDevicePolling(true);
+      try {
+        await navigator.clipboard?.writeText(ch.userCode);
+      } catch {
+        // optional copy
+      }
+      setGhMsgOk(true);
+      setGhMsg(`Code ${ch.userCode} copied! Authorize in browser — waiting automatically...`);
+      window.open(ch.verificationUri, '_blank', 'noopener,noreferrer');
+    } catch (err) {
+      setGhMsgOk(false);
+      setGhMsg(err instanceof Error ? err.message : 'Could not start Device Flow.');
+    } finally {
+      setGhBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!devicePolling || !deviceChallenge || !oauthClientId.trim()) return;
+    let stopped = false;
+    let timerId: number | undefined;
+
+    const pollOnce = async (delaySec: number) => {
+      timerId = window.setTimeout(async () => {
+        if (stopped) return;
+        try {
+          const res = await pollGitHubDeviceToken(oauthClientId, deviceChallenge.deviceCode);
+          if (stopped) return;
+          if (res.status === 'authorized') {
+            setGhAccount(res.account);
+            await onUpdateIntegration('github', {
+              enabled: true,
+              secrets: { token: res.accessToken },
+            });
+            setDevicePolling(false);
+            setDeviceChallenge(null);
+            setGhMsgOk(true);
+            setGhMsg(`Signed in via GitHub Device Flow as @${res.account.login}!`);
+            return;
+          }
+          void pollOnce(res.interval || deviceChallenge.interval || 5);
+        } catch (err) {
+          if (stopped) return;
+          setDevicePolling(false);
+          setGhMsgOk(false);
+          setGhMsg(err instanceof Error ? err.message : 'Device sign-in stopped.');
+        }
+      }, delaySec * 1000);
+    };
+
+    void pollOnce(deviceChallenge.interval || 5);
+    return () => {
+      stopped = true;
+      if (timerId) window.clearTimeout(timerId);
+    };
+  }, [devicePolling, deviceChallenge, oauthClientId, onUpdateIntegration]);
+
   const handleDisconnectGitHub = () => {
     saveGitHubToken('');
     setGhAccount(getGitHubAccountStatus());
-    setGhMsg('Disconnected on-device GitHub token.');
+    setDevicePolling(false);
+    setDeviceChallenge(null);
+    setGhMsgOk(true);
+    setGhMsg('Signed out of GitHub on this device.');
   };
 
   const handleExport = async () => {
@@ -381,28 +523,56 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
         </div>
       </div>
 
-      {/* 1.5. ON-DEVICE GITHUB ACCOUNT CARD */}
+      {/* 1.5. ON-DEVICE GITHUB SIGN-IN CARD */}
       <div className="connect-card" data-testid="github-account-card">
         <div className="connect-card-head">
           <div>
-            <span className="eyebrow">GITHUB SYNC & LIVE PAGES</span>
+            <span className="eyebrow">GITHUB SYNC &amp; LIVE PAGES</span>
             <h4 className="connect-title">
-              {ghAccount.connected ? `@${ghAccount.login}` : 'Connect GitHub Account'}
+              {ghAccount.connected ? `@${ghAccount.login}` : 'Sign in to GitHub'}
             </h4>
           </div>
           <span className={`status-pill ${ghAccount.connected ? 'st-ok' : 'st-warn'}`}>
-            {ghAccount.connected ? 'CONNECTED' : 'PAT NEEDED'}
+            {ghAccount.connected ? 'SIGNED IN' : 'NOT SIGNED IN'}
           </span>
         </div>
 
         <p className="connect-desc">
-          Browse &amp; create repos, import codebases, commit or open PRs, and publish live GitHub Pages sites directly from your phone — no PC server required.
+          Create &amp; browse repos, import codebases, commit or open PRs, and publish live GitHub Pages directly from your phone.
         </p>
 
         {ghAccount.maskedToken && (
           <div className="ai-meta-chips">
-            <span className="cap-chip">Token: {ghAccount.maskedToken}</span>
             {ghAccount.name && <span className="cap-chip">Account: {ghAccount.name}</span>}
+            <span className="cap-chip">Key: {ghAccount.maskedToken}</span>
+          </div>
+        )}
+
+        {!ghAccount.connected && (
+          <div className="gh-signin-box">
+            <div className="connect-row-actions" style={{ flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn-primary-sm"
+                data-testid="github-quick-signin-btn"
+                disabled={ghBusy}
+                onClick={handleOpenGitHubSignIn}
+              >
+                <ExternalLink size={13} /> Sign in on GitHub ↗
+              </button>
+              <button
+                type="button"
+                className="btn-secondary-sm"
+                data-testid="github-paste-signin-btn"
+                disabled={ghBusy}
+                onClick={() => void handlePasteAndSignIn()}
+              >
+                <Copy size={13} /> {ghBusy ? 'Signing in...' : 'Paste & Sign In'}
+              </button>
+            </div>
+            <p className="gh-signin-steps">
+              <strong>2-Tap Sign-In:</strong> 1) Tap <strong>Sign in on GitHub ↗</strong> (auto-checked na ang permissions) → scroll down &amp; tap green <strong>Generate token</strong> → Copy. 2) Balik dito at tap <strong>Paste &amp; Sign In</strong>!
+            </p>
           </div>
         )}
 
@@ -414,8 +584,8 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
               data-testid="github-pat-input"
               placeholder={
                 ghAccount.connected
-                  ? 'Paste new GitHub PAT to replace...'
-                  : 'Paste GitHub PAT (ghp_... or github_pat_... with repo scope)'
+                  ? 'Paste new GitHub token to switch account...'
+                  : 'Or paste token manually here (ghp_... / gho_...)'
               }
               value={ghTokenDraft}
               onChange={(e) => setGhTokenDraft(e.target.value)}
@@ -426,10 +596,75 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
               data-testid="github-connect-btn"
               disabled={ghBusy || (!ghTokenDraft.trim() && !ghAccount.maskedToken)}
             >
-              <GitBranch size={13} /> {ghBusy ? 'Verifying...' : ghAccount.connected ? 'Verify' : 'Connect'}
+              <GitBranch size={13} /> {ghBusy ? 'Signing in...' : ghAccount.connected ? 'Verify' : 'Sign In'}
             </button>
           </div>
         </form>
+
+        {!ghAccount.connected && (
+          <div className="gh-device-flow-wrap">
+            <button
+              type="button"
+              className="btn-ghost-sm"
+              onClick={() => setShowDeviceFlow((v) => !v)}
+            >
+              {showDeviceFlow ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              <span>Sign in via 8-Digit Browser Code (OAuth Device Flow)</span>
+            </button>
+
+            {showDeviceFlow && (
+              <div className="gh-device-drawer">
+                <p className="gh-signin-steps" style={{ margin: 0 }}>
+                  Zero token copying! Paste your public GitHub OAuth App <strong>Client ID</strong> (create free once at{' '}
+                  <a href={GITHUB_NEW_OAUTH_APP_URL} target="_blank" rel="noreferrer" className="link-inline">
+                    github.com/settings/applications/new
+                  </a>{' '}
+                  with <em>Enable Device Flow</em> checked):
+                </p>
+                <div className="ai-key-row">
+                  <input
+                    type="text"
+                    className="text-input"
+                    placeholder="Ov23li... (GitHub OAuth Client ID)"
+                    value={oauthClientId}
+                    onChange={(e) => setOauthClientId(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn-primary-sm"
+                    disabled={ghBusy || !oauthClientId.trim()}
+                    onClick={() => void handleStartDeviceCode()}
+                  >
+                    Get Code
+                  </button>
+                </div>
+
+                {deviceChallenge && (
+                  <div className="gh-device-code-card">
+                    <div>
+                      <span className="eyebrow">ENTER THIS 8-DIGIT CODE ON GITHUB</span>
+                      <div className="gh-user-code">{deviceChallenge.userCode}</div>
+                    </div>
+                    <div className="connect-row-actions" style={{ flexWrap: 'wrap' }}>
+                      <a
+                        href={deviceChallenge.verificationUri}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="btn-primary-sm"
+                        style={{ textDecoration: 'none' }}
+                      >
+                        <ExternalLink size={13} /> Open github.com/login/device
+                      </a>
+                      {devicePolling && (
+                        <span className="cap-chip">Waiting for browser approval...</span>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {ghAccount.maskedToken && (
           <div className="connect-row-actions">
@@ -438,14 +673,18 @@ export const ConnectPanel: React.FC<ConnectPanelProps> = ({
               className="btn-secondary-sm"
               onClick={handleDisconnectGitHub}
             >
-              Disconnect Token
+              Sign Out
             </button>
           </div>
         )}
 
         {ghMsg && (
           <div className="last-msg-line">
-            <CheckCircle2 size={13} className="term-pass-txt" />
+            {ghMsgOk ? (
+              <CheckCircle2 size={13} className="term-pass-txt" />
+            ) : (
+              <XCircle size={13} className="term-fail-txt" />
+            )}
             <span>{ghMsg}</span>
           </div>
         )}

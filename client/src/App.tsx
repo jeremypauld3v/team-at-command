@@ -162,10 +162,33 @@ export function App() {
     };
   }, []);
 
-  // Hold Screen Wake Lock while any AI stage is actively running so Android does not drop Wi-Fi mid-generation
-  const hasRunningStages = Boolean(state?.tasks?.some((t) => t.status === 'in_progress'));
+  // Hold Screen Wake Lock + Native Android Foreground Keep-Alive Service while any AI stage is running
+  const runningStageCount = state?.tasks?.filter((t) => t.status === 'in_progress').length ?? 0;
+  const hasRunningStages = runningStageCount > 0;
   useEffect(() => {
-    if (!hasRunningStages) return;
+    const nativeBridge = (window as unknown as {
+      TacNative?: { setKeepAlive?: (active: boolean, statusText: string) => void };
+    }).TacNative;
+
+    if (!hasRunningStages) {
+      try {
+        nativeBridge?.setKeepAlive?.(false, '');
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    try {
+      const label =
+        runningStageCount > 1
+          ? `${runningStageCount} AI teammates working in parallel...`
+          : 'AI teammate actively building your project...';
+      nativeBridge?.setKeepAlive?.(true, label);
+    } catch {
+      // ignore
+    }
+
     let sentinel: { release?: () => Promise<void> } | null = null;
     let cancelled = false;
     const requestLock = async () => {
@@ -194,8 +217,13 @@ export function App() {
       cancelled = true;
       document.removeEventListener('visibilitychange', onVis);
       void sentinel?.release?.().catch(() => {});
+      try {
+        nativeBridge?.setKeepAlive?.(false, '');
+      } catch {
+        // ignore
+      }
     };
-  }, [hasRunningStages]);
+  }, [hasRunningStages, runningStageCount]);
 
   // Keep command bar smartly aligned with active project lifecycle without overriding manual "+ New" clicks
   useEffect(() => {
@@ -228,23 +256,40 @@ export function App() {
     };
   }, [state?.projects?.length, state?.company?.blueprintId, state?.activeProjectId, state?.activity?.length]);
 
-  // Detect mobile soft keyboard via visualViewport so bottom chrome folds cleanly with zero overlap
+  // Detect mobile soft keyboard via Android native IME bridge + visualViewport so bottom chrome folds cleanly
   useEffect(() => {
     const vv = window.visualViewport;
-    const baseHeight = window.innerHeight;
+    let maxHeight = Math.max(window.innerHeight, vv ? vv.height : 0);
+
     const onResize = () => {
       if (window.innerWidth > 960) {
         setKeyboardOpen(false);
         return;
       }
+      const win = window as unknown as { __tacImeOpen?: boolean };
+      if (typeof win.__tacImeOpen === 'boolean') {
+        setKeyboardOpen(win.__tacImeOpen);
+        return;
+      }
       const curH = vv ? vv.height : window.innerHeight;
-      setKeyboardOpen(curH < Math.max(460, baseHeight * 0.76));
+      if (curH > maxHeight) maxHeight = curH;
+      setKeyboardOpen(curH < Math.max(440, maxHeight * 0.78));
     };
+
+    const onNativeIme = (e: Event) => {
+      const custom = e as CustomEvent<{ open?: boolean }>;
+      if (typeof custom.detail?.open === 'boolean') {
+        setKeyboardOpen(custom.detail.open);
+      }
+    };
+
     vv?.addEventListener('resize', onResize);
     window.addEventListener('resize', onResize);
+    window.addEventListener('tac-ime-change', onNativeIme);
     return () => {
       vv?.removeEventListener('resize', onResize);
       window.removeEventListener('resize', onResize);
+      window.removeEventListener('tac-ime-change', onNativeIme);
     };
   }, []);
 
@@ -365,7 +410,14 @@ export function App() {
     state.projects.find((p) => p.id === state.activeProjectId) ?? state.projects[0] ?? null;
   const pendingApprovals = state.approvals.filter((a) => a.status === 'pending').length;
   const selectedAgent = state.agents.find((a) => a.id === selectedAgentId) ?? null;
-  const activeStream = activeProject ? liveStreams[activeProject.id] ?? null : null;
+  const allLiveStreamValues = Object.values(liveStreams);
+  const activeStream = activeProject
+    ? liveStreams[activeProject.id] ??
+      allLiveStreamValues
+        .filter((s) => s.projectId === activeProject.id)
+        .sort((a, b) => b.updatedAt - a.updatedAt)[0] ??
+      null
+    : null;
   const settingsTargetProject = projectSettingsId
     ? state.projects.find((p) => p.id === projectSettingsId) ?? null
     : null;
@@ -476,9 +528,6 @@ export function App() {
   const activeBlockedTask = activeProject
     ? state.tasks.find((t) => t.projectId === activeProject.id && t.status === 'needs_boss_input') ?? null
     : null;
-  const activeRunningTask = activeProject
-    ? state.tasks.find((t) => t.projectId === activeProject.id && t.status === 'in_progress') ?? null
-    : null;
   const activeBlockedMessage = activeBlockedTask
     ? state.activity.find(
         (evt) =>
@@ -486,9 +535,62 @@ export function App() {
           (!activeProject || evt.message.includes(activeProject.title.slice(0, 18)))
       )?.message ?? `Stage "${activeBlockedTask.title}" stopped.`
     : null;
-  const activeRunningAgent = activeRunningTask
-    ? state.agents.find((a) => a.id === activeRunningTask.assigneeId) ?? null
-    : null;
+
+  // Build multi-agent simultaneous live progress list across all parallel tasks & active streams!
+  const runningStreamEntries = (() => {
+    const entries: Array<{
+      key: string;
+      projectId: string;
+      agentName: string;
+      speechOrTitle: string;
+      stream: LiveStreamStatus | null;
+    }> = [];
+    const seenPairs = new Set<string>();
+
+    const sortedInProgress = state.tasks
+      .filter((t) => t.status === 'in_progress')
+      .sort((a, b) => {
+        const aFocus = activeProject && a.projectId === activeProject.id ? 0 : 1;
+        const bFocus = activeProject && b.projectId === activeProject.id ? 0 : 1;
+        return aFocus - bFocus;
+      });
+
+    for (const t of sortedInProgress) {
+      const ag = state.agents.find((a) => a.id === t.assigneeId) ?? null;
+      const pairKey = `${t.projectId}:${t.assigneeId}`;
+      seenPairs.add(pairKey);
+      const proj = state.projects.find((p) => p.id === t.projectId);
+      const isOtherProj = activeProject && t.projectId !== activeProject.id;
+      const baseName = ag?.name ?? 'Teammate';
+      const labelName = isOtherProj && proj ? `${baseName} · ${proj.title.slice(0, 12)}` : baseName;
+      const matchedStream = liveStreams[pairKey] ?? liveStreams[t.projectId] ?? null;
+
+      entries.push({
+        key: `${pairKey}:${t.id}`,
+        projectId: t.projectId,
+        agentName: labelName,
+        speechOrTitle: matchedStream?.taskTitle || ag?.speech || t.title,
+        stream: matchedStream,
+      });
+    }
+
+    // Also surface any auxiliary live stream (e.g. Dev running QA Auto-Fix while Tess owns the QA stage)
+    for (const s of allLiveStreamValues) {
+      const pairKey = `${s.projectId}:${s.agentId}`;
+      if (seenPairs.has(pairKey)) continue;
+      if (!state.projects.some((p) => p.id === s.projectId)) continue;
+      seenPairs.add(pairKey);
+      entries.push({
+        key: `aux:${pairKey}`,
+        projectId: s.projectId,
+        agentName: s.agentName,
+        speechOrTitle: s.taskTitle,
+        stream: s,
+      });
+    }
+
+    return entries;
+  })();
 
   const handleExportBackup = async () => {
     const payload = await tacApi.exportBackup();
@@ -626,13 +728,18 @@ export function App() {
               </div>
             )}
 
-            {activeProject && !activeBlockedTask && activeRunningTask && (
-              <LiveStreamBanner
-                agentName={activeRunningAgent?.name ?? 'Team'}
-                speechOrTitle={activeRunningAgent?.speech || activeRunningTask.title}
-                stream={activeStream}
-                onStop={() => void handleCancelProject(activeProject.id)}
-              />
+            {runningStreamEntries.length > 0 && (
+              <div className="live-streams-stack" data-testid="live-streams-stack">
+                {runningStreamEntries.map((item) => (
+                  <LiveStreamBanner
+                    key={item.key}
+                    agentName={item.agentName}
+                    speechOrTitle={item.speechOrTitle}
+                    stream={item.stream}
+                    onStop={() => void handleCancelProject(item.projectId)}
+                  />
+                ))}
+              </div>
             )}
 
             <div className="command-meta-bar">

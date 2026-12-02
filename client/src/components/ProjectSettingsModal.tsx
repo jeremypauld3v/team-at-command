@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Copy,
   DownloadCloud,
   ExternalLink,
   FolderGit2,
@@ -21,6 +22,7 @@ import type {
 import {
   createGitHubRepo,
   getGitHubAccountStatus,
+  GITHUB_QUICK_AUTH_URL,
   listGitHubRepos,
   verifyGitHubToken,
 } from '../githubClient';
@@ -103,24 +105,39 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
     };
   };
 
-  const handleQuickConnectPat = async () => {
-    if (!patDraft.trim()) return;
+  const handleQuickConnectPat = async (overrideToken?: string) => {
+    const token = (overrideToken ?? patDraft).trim();
+    if (!token) return;
     setBusy(true);
     setBanner(null);
     try {
-      const acct = await verifyGitHubToken(patDraft.trim());
+      const acct = await verifyGitHubToken(token);
       setGhAccount(acct);
       setPatDraft('');
-      setBanner({ ok: true, msg: `Connected to GitHub as @${acct.login}!` });
+      setBanner({ ok: true, msg: `Signed in to GitHub as @${acct.login}!` });
       const list = await listGitHubRepos();
       setRepos(list);
     } catch (err) {
       setBanner({
         ok: false,
-        msg: err instanceof Error ? err.message : 'GitHub PAT verification failed.',
+        msg: err instanceof Error ? err.message : 'GitHub sign-in failed.',
       });
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handlePasteAndSignIn = async () => {
+    try {
+      const clip = (await navigator.clipboard.readText()).trim();
+      if (!clip) {
+        setBanner({ ok: false, msg: 'Clipboard is empty — tap "Sign in on GitHub ↗" and copy the generated token first.' });
+        return;
+      }
+      setPatDraft(clip);
+      await handleQuickConnectPat(clip);
+    } catch {
+      setBanner({ ok: false, msg: 'Long-press the field below to paste your token, then tap Sign In.' });
     }
   };
 
@@ -279,27 +296,47 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
                 <strong>GitHub Repository &amp; Live Hosting</strong>
               </div>
               <span className={`status-pill ${ghAccount.connected ? 'st-ok' : 'st-warn'}`}>
-                {ghAccount.connected ? `@${ghAccount.login}` : 'Connect PAT'}
+                {ghAccount.connected ? `@${ghAccount.login}` : 'Not Signed In'}
               </span>
             </div>
 
             {!ghAccount.connected && (
-              <div className="ai-key-row">
-                <input
-                  type="password"
-                  className="text-input"
-                  placeholder="Paste GitHub PAT (ghp_... with repo scope)"
-                  value={patDraft}
-                  onChange={(e) => setPatDraft(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="btn-secondary-sm"
-                  disabled={busy || !patDraft.trim()}
-                  onClick={() => void handleQuickConnectPat()}
-                >
-                  Connect PAT
-                </button>
+              <div className="gh-signin-box">
+                <div className="connect-row-actions" style={{ flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn-primary-sm"
+                    disabled={busy}
+                    onClick={() => window.open(GITHUB_QUICK_AUTH_URL, '_blank', 'noopener,noreferrer')}
+                  >
+                    <ExternalLink size={13} /> Sign in on GitHub ↗
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary-sm"
+                    disabled={busy}
+                    onClick={() => void handlePasteAndSignIn()}
+                  >
+                    <Copy size={13} /> Paste &amp; Sign In
+                  </button>
+                </div>
+                <div className="ai-key-row">
+                  <input
+                    type="password"
+                    className="text-input"
+                    placeholder="Or paste token manually (ghp_... / gho_...)"
+                    value={patDraft}
+                    onChange={(e) => setPatDraft(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn-secondary-sm"
+                    disabled={busy || !patDraft.trim()}
+                    onClick={() => void handleQuickConnectPat()}
+                  >
+                    Sign In
+                  </button>
+                </div>
               </div>
             )}
 
